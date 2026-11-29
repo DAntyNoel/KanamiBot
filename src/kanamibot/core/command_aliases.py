@@ -29,15 +29,24 @@ async def _is_bare_chinese_alias(
 BareChineseAlias = Annotated[bool, Depends(_is_bare_chinese_alias)]
 
 
-async def _has_command_boundary(
-    bare_alias: BareChineseAlias,
-    args: CommandArgs,
-    whitespace: Annotated[str | None, CommandWhitespace()],
-) -> bool:
-    return not bare_alias or bool(whitespace) or not (args and args.extract_plain_text())
+def alias_boundary(*allow_attached: str) -> Rule:
+    async def _has_command_boundary(
+        bare_alias: BareChineseAlias,
+        args: CommandArgs,
+        whitespace: Annotated[str | None, CommandWhitespace()],
+        raw_command: Annotated[str | None, RawCommand()],
+    ) -> bool:
+        return (
+            not bare_alias
+            or raw_command in allow_attached
+            or bool(whitespace)
+            or not (args and args.extract_plain_text())
+        )
+
+    return Rule(_has_command_boundary)
 
 
-ALIAS_BOUNDARY = Rule(_has_command_boundary)
+ALIAS_BOUNDARY = alias_boundary()
 
 
 async def _get_shell_args(

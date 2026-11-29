@@ -17,6 +17,7 @@ from kanamibot.core.command_aliases import (
     BareChineseAlias,
     CommandArgs,
     ShellArgs,
+    alias_boundary,
     finish_command_failure,
 )
 from kanamibot.core.group_manager import ADMIN_PERMISSION, ModuleRule
@@ -43,7 +44,9 @@ from kanamibot.core.utils.text import get_best_items_by_text_list
 from .buffer import send_buffer
 
 MODULE_NAME = "image"
-GROUP_RULE = ModuleRule(MODULE_NAME) & ALIAS_BOUNDARY
+IMAGE_MODULE_RULE = ModuleRule(MODULE_NAME)
+GROUP_RULE = IMAGE_MODULE_RULE & ALIAS_BOUNDARY
+GALLERY_RULE = IMAGE_MODULE_RULE & alias_boundary("随机", "所有")
 IMAGE_PREVIEW_LIMIT = 5
 _CQ_IMAGE_TAG_PATTERN = re.compile(r"^\[CQ:image(?:,|\])", re.IGNORECASE)
 
@@ -259,7 +262,7 @@ pick_image_matcher = on_shell_command(
     parser=pick_parser,
     priority=10,
     block=True,
-    rule=GROUP_RULE,
+    rule=GALLERY_RULE,
 )
 
 
@@ -269,10 +272,13 @@ async def pick_image_handler(
     event: GroupMessageEvent,
     matcher: Matcher,
     args: ShellArgs,
+    bare_alias: BareChineseAlias = False,
 ) -> None:
     alias = args.folder
     folder = get_folder_name(alias)
     if not folder:
+        if bare_alias:
+            matcher.block = False
         await matcher.finish()
 
     images = get_visible_images(folder, event.group_id)
@@ -291,7 +297,7 @@ list_image_matcher = on_shell_command(
     parser=list_parser,
     priority=10,
     block=True,
-    rule=GROUP_RULE,
+    rule=GALLERY_RULE,
     permission=ADMIN_PERMISSION,
 )
 

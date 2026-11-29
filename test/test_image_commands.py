@@ -5,7 +5,7 @@ from argparse import Namespace
 from pathlib import Path
 from time import monotonic
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 import nonebot
 from nonebot.adapters.onebot.v11 import Adapter, Bot, GroupMessageEvent, Message, MessageSegment
@@ -302,27 +302,68 @@ class BareImageAliasTest(unittest.IsolatedAsyncioTestCase):
             TrieRule.get_value(self.bot, event, state)
         await check_and_run_matcher(matcher, self.bot, event, state)
 
-    async def test_ambiguous_gallery_listing_is_quiet(self) -> None:
+    async def test_invalid_bare_gallery_commands_are_quiet(self) -> None:
         from kanamibot.plugins import image
 
         with (
             patch.object(image, "get_folder_name", return_value=None) as get_folder,
-            patch.object(image, "create_image_gallery", return_value=b"image") as create_gallery,
+            patch.object(image, "create_image_gallery") as create_gallery,
+            patch.object(image, "get_visible_images") as get_visible,
         ):
-            await self.dispatch(image.list_image_matcher, "所有人集合", "所有")
-            await self.dispatch(image.list_image_matcher, "所有", "所有")
+            for matcher, command, unknown in (
+                (image.list_image_matcher, "所有", "人集合"),
+                (image.pick_image_matcher, "随机", "应变"),
+            ):
+                with self.subTest(command=command):
+                    await self.dispatch(matcher, command, command)
+                    await self.dispatch(matcher, f"{command}猫图 多余参数", command)
+                    get_folder.assert_not_called()
+                    await self.dispatch(matcher, command + unknown, command)
+                    get_folder.assert_called_once_with(unknown)
+                    get_folder.reset_mock()
+                    await self.dispatch(matcher, f"{command} 不存在的图库", command)
+                    get_folder.assert_called_once_with("不存在的图库")
+                    get_folder.reset_mock()
+            await self.dispatch(image.pick_image_matcher, "来点猫图", "来点")
             get_folder.assert_not_called()
-            await self.dispatch(image.list_image_matcher, "所有 不存在的图库", "所有")
             self.send.assert_not_awaited()
+            create_gallery.assert_not_called()
+            get_visible.assert_not_called()
 
             with self.assertRaises(StopPropagation):
                 await self.dispatch(image.list_image_matcher, "/所有 不存在的图库", "所有")
             self.assertEqual(str(self.send.await_args.kwargs["message"]), "图库不存在。")
 
-            get_folder.return_value = "猫图"
-            with self.assertRaises(StopPropagation):
-                await self.dispatch(image.list_image_matcher, "所有 猫图", "所有")
-            create_gallery.assert_called_once_with("猫图", 100)
+    async def test_gallery_commands_accept_an_existing_gallery_without_a_space(self) -> None:
+        from kanamibot.plugins import image
+
+        entry = {"id": "1", "filename": "1.png"}
+        with (
+            patch.object(image, "get_folder_name", return_value="cats") as get_folder,
+            patch.object(image, "create_image_gallery", return_value=b"image") as create_gallery,
+            patch.object(image, "get_visible_images", return_value=[entry]) as get_visible,
+            patch.object(image, "_send_stored_image", new_callable=AsyncMock) as send_image,
+        ):
+            for separator in ("", " "):
+                with self.subTest(separator=separator):
+                    with self.assertRaises(StopPropagation):
+                        await self.dispatch(
+                            image.list_image_matcher, f"所有{separator}猫图", "所有"
+                        )
+                    create_gallery.assert_called_once_with("cats", 100)
+                    self.assertEqual(self.send.await_args.kwargs["message"].type, "image")
+                    create_gallery.reset_mock()
+
+                    with self.assertRaises(StopPropagation):
+                        await self.dispatch(
+                            image.pick_image_matcher, f"随机{separator}猫图", "随机"
+                        )
+                    get_visible.assert_called_once_with("cats", 100)
+                    send_image.assert_awaited_once_with(image.pick_image_matcher, "cats", entry)
+                    get_visible.reset_mock()
+                    send_image.reset_mock()
+                    self.assertEqual(get_folder.call_args_list, [call("猫图"), call("猫图")])
+                    get_folder.reset_mock()
 
     async def test_delete_alias_requires_a_command_and_a_tracked_reply(self) -> None:
         from kanamibot.plugins import image
