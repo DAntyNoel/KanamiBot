@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, Mock, call, patch
 
 import nonebot
 from nonebot.adapters.onebot.v11 import Adapter, Bot, GroupMessageEvent, Message, MessageSegment
+from nonebot.adapters.onebot.v11.bot import _check_reply
 from nonebot.exception import FinishedException, ParserExit, StopPropagation
 from nonebot.message import check_and_run_matcher
 from nonebot.rule import TRIE_VALUE, TrieRule
@@ -273,7 +274,7 @@ class BareImageAliasTest(unittest.IsolatedAsyncioTestCase):
         )
 
     async def dispatch(
-        self, matcher, text: str, command: str | None = None, reply: int | None = None
+        self, matcher, text: str | Message, command: str | None = None, reply: int | None = None
     ) -> None:
         message = Message(text)
         if reply is not None:
@@ -294,13 +295,79 @@ class BareImageAliasTest(unittest.IsolatedAsyncioTestCase):
                 "sender": {"user_id": 200, "role": "owner"},
             }
         )
-        prefix = "/" if text.startswith("/") else ""
+        if message[0].type == "reply":
+            await _check_reply(self.bot, event)
+        prefix = "/" if message.extract_plain_text().startswith("/") else ""
         state = {}
         with patch.object(TrieRule, "prefix", TrieRule.prefix.copy()):
             if command is not None:
                 TrieRule.prefix[prefix + command] = TRIE_VALUE(prefix, (command,))
             TrieRule.get_value(self.bot, event, state)
         await check_and_run_matcher(matcher, self.bot, event, state)
+
+    async def test_save_accepts_attached_and_quoted_images_without_a_space(self) -> None:
+        from kanamibot.plugins import image
+
+        picture = MessageSegment.image("https://example.invalid/picture.png")
+        quoted = {
+            "time": 0,
+            "message_type": "group",
+            "message_id": 99,
+            "real_id": 99,
+            "sender": {"user_id": 300},
+            "message": Message(picture),
+        }
+        with (
+            patch.object(self.bot, "call_api", new=AsyncMock(return_value=quoted)),
+            patch.object(image, "get_first_superuser", return_value=999),
+            patch.object(image, "get_folder_name", return_value="cats") as get_folder,
+            patch("kanamibot.core.utils.image.httpx.AsyncClient") as client_factory,
+            patch.object(image, "guess_extension", return_value="png"),
+            patch.object(image, "similar_images", return_value=[]),
+            patch.object(image, "save_image", return_value={"status": "created"}) as save,
+            patch.object(image, "react_ok") as react,
+        ):
+            client = client_factory.return_value.__aenter__.return_value
+            client.get.return_value = Mock(content=b"picture")
+            for message, command in (
+                (Message("保存猫图 可爱") + picture, "保存"),
+                (MessageSegment.reply(99) + "保存猫图 可爱", "保存"),
+                (Message("存图猫图 可爱") + picture, "存图"),
+                (Message("收图猫图 可爱") + picture, "收图"),
+                (Message("保存 猫图 可爱") + picture, "保存"),
+            ):
+                with self.subTest(message=str(message)):
+                    with self.assertRaises(StopPropagation):
+                        await self.dispatch(image.save_image_matcher, message, command)
+                    get_folder.assert_called_once_with("猫图")
+                    client.get.assert_awaited_once_with(picture.data["file"])
+                    save.assert_called_once_with(
+                        b"picture", "png", "cats", tags=["可爱"], qq=200, group=100
+                    )
+                    react.assert_awaited_once()
+                    get_folder.reset_mock()
+                    client.get.reset_mock()
+                    save.reset_mock()
+                    react.reset_mock()
+            self.send.assert_not_awaited()
+
+    async def test_invalid_bare_save_commands_are_quiet(self) -> None:
+        from kanamibot.plugins import image
+
+        picture = MessageSegment.image("https://example.invalid/picture.png")
+        with (
+            patch.object(image, "get_first_superuser", return_value=999),
+            patch.object(image, "get_folder_name", return_value=None) as get_folder,
+            patch.object(image, "download_all_images_from_event", return_value=[]) as download,
+            patch.object(image, "save_image") as save,
+        ):
+            await self.dispatch(image.save_image_matcher, Message("保存") + picture, "保存")
+            get_folder.assert_not_called()
+            await self.dispatch(image.save_image_matcher, Message("保存未知图库") + picture, "保存")
+            get_folder.assert_called_once_with("未知图库")
+            download.assert_not_awaited()
+            save.assert_not_called()
+            self.send.assert_not_awaited()
 
     async def test_invalid_bare_gallery_commands_are_quiet(self) -> None:
         from kanamibot.plugins import image

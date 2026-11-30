@@ -3,11 +3,12 @@ from __future__ import annotations
 import random
 import re
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 from nonebot import on_command, on_shell_command
 from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent, Message, MessageSegment
 from nonebot.internal.matcher import Matcher
+from nonebot.params import CommandWhitespace
 from nonebot.plugin import PluginMetadata
 from nonebot.rule import ArgumentParser, Rule
 
@@ -146,16 +147,17 @@ def _format_image_info(image: dict[str, Any]) -> str:
 
 
 save_parser = ArgumentParser()
-save_parser.add_argument("folder", type=str, help="文件夹名称/别名")
+save_parser.add_argument("folder", help="文件夹名称/别名")
 save_parser.add_argument("tags", nargs="*", default=[], help="图片标签")
+SAVE_IMAGE_ALIASES = {"保存", "存图", "收图"}
 
 save_image_matcher = on_shell_command(
     "save_image",
-    aliases={"保存", "存图", "收图"},
+    aliases=SAVE_IMAGE_ALIASES,
     parser=save_parser,
     priority=10,
     block=True,
-    rule=GROUP_RULE,
+    rule=IMAGE_MODULE_RULE & alias_boundary(*SAVE_IMAGE_ALIASES),
 )
 
 
@@ -167,9 +169,10 @@ async def save_image_handler(
     matcher: Matcher,
     args: ShellArgs,
     bare_alias: BareChineseAlias = False,
+    whitespace: Annotated[str | None, CommandWhitespace()] = None,
 ) -> None:
     alias = args.folder
-    if not alias:
+    if not isinstance(alias, str) or not alias:
         await finish_command_failure(matcher, "找不到指定图库。", quiet=bare_alias)
     tags = _plain_tags(args.tags)
 
@@ -178,8 +181,8 @@ async def save_image_handler(
 
     folder = get_folder_name(alias)
     unknown_folder_message = "该图库不存在，只有首个超管可以创建新图库。"
-    if not folder and not (can_create_folder or bare_alias):
-        await matcher.finish(unknown_folder_message)
+    if not folder and not can_create_folder and (not bare_alias or not whitespace):
+        await finish_command_failure(matcher, unknown_folder_message, quiet=bare_alias)
 
     images_bytes = await download_all_images_from_event(event, bot)
     if not images_bytes:
