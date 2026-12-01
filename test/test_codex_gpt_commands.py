@@ -130,16 +130,15 @@ class CodexGPTCommandTest(unittest.IsolatedAsyncioTestCase):
     async def test_generation_and_edit_use_selected_model(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             image_store = ImageSessionStore(80, Path(temp_dir) / "images.json")
-            await image_store.set_model("private:2", "custom-image")
             with (
                 patch.object(codex_gpt, "image_store", image_store),
                 patch.object(
                     codex_gpt,
                     "config",
-                    SimpleNamespace(is_configured=True, image_model="default-image"),
+                    SimpleNamespace(is_configured=True, image_model="default-image", api_key=""),
                 ),
                 patch.object(codex_gpt, "_reply", return_value=""),
-                patch.object(codex_gpt.codex_image, "send", AsyncMock()),
+                patch.object(codex_gpt.codex_image, "send", AsyncMock()) as send,
                 patch.object(
                     codex_gpt.client,
                     "create_image",
@@ -149,21 +148,36 @@ class CodexGPTCommandTest(unittest.IsolatedAsyncioTestCase):
                         )
                     ),
                 ) as create,
-                patch.object(codex_gpt, "_store_codex_image_assets", return_value=[]),
-                patch.object(codex_gpt, "_store_codex_image_asset", return_value=None) as save,
+                patch.object(
+                    codex_gpt.image_storage, "upload", return_value={"status": "created"}
+                ) as upload,
             ):
-                for images in ([], [b"input"]):
-                    await codex_gpt._run_image(
-                        SimpleNamespace(), SimpleNamespace(), "private:2", "draw", images
-                    )
-                    self.assertEqual(create.call_args.kwargs["model"], "custom-image")
-                    self.assertEqual(create.call_args.kwargs["images"], images)
-                    self.assertEqual(save.call_args.kwargs["model"], "custom-image")
-                await image_store.set_model("private:2", None)
-                await codex_gpt._run_image(
-                    SimpleNamespace(), SimpleNamespace(), "private:2", "draw"
-                )
-                self.assertEqual(create.call_args.kwargs["model"], "default-image")
+                for selected_model, images in (
+                    ("custom-image", []),
+                    ("custom-image", [b"input"]),
+                    (None, []),
+                ):
+                    with self.subTest(selected_model=selected_model, images=images):
+                        model = selected_model or "default-image"
+                        await image_store.set_model("private:2", selected_model)
+                        create.reset_mock()
+                        upload.reset_mock()
+                        await codex_gpt._run_image(
+                            SimpleNamespace(), SimpleNamespace(), "private:2", "draw", images
+                        )
+                        create.assert_awaited_once()
+                        self.assertEqual(create.await_args.kwargs["model"], model)
+                        self.assertEqual(create.await_args.kwargs["images"], images)
+                        self.assertEqual(
+                            [
+                                (call.kwargs["media_source"], call.kwargs["model"])
+                                for call in upload.call_args_list
+                            ],
+                            [("qq", model)] * len(images) + [("openai", model)],
+                        )
+                        self.assertEqual(
+                            send.await_args.args[0][-1], codex_gpt.MessageSegment.image(b"image")
+                        )
 
 
 if __name__ == "__main__":

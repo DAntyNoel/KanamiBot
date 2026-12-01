@@ -1138,6 +1138,7 @@ def _store_codex_image_assets(
     session_id: str,
     prompt: str,
     event: MessageEvent,
+    model: str | None = None,
     verify_hash_collision: bool = False,
 ) -> list[dict[str, object]]:
     records: list[dict[str, object]] = []
@@ -1149,6 +1150,7 @@ def _store_codex_image_assets(
             prompt=prompt,
             event=event,
             input_index=index,
+            model=model,
             verify_hash_collision=verify_hash_collision,
         )
         if record:
