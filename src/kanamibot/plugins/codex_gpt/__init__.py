@@ -18,6 +18,7 @@ from nonebot.permission import SUPERUSER
 from nonebot.plugin import PluginMetadata
 
 from kanamibot.core.chat_history import load_recent_group_history
+from kanamibot.core.check_perm import is_superuser_or_in_owned_group
 from kanamibot.core.group_manager import ModuleRule, group_config
 from kanamibot.core.media_storage import AdvancedMediaStorageSystem
 from kanamibot.core.paths import DATA_DIR
@@ -141,6 +142,9 @@ async def _run_active_reply_from_preprocessor(bot: Bot, event: GroupMessageEvent
 
 @codex_image.handle()
 async def handle_codex_image(bot: Bot, event: MessageEvent):
+    if not await is_superuser_or_in_owned_group(bot, event):
+        return
+
     prompt = _extract_image_payload(event)
     session_id = _session_id(event)
 

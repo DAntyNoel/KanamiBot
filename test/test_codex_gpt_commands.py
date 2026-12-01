@@ -6,16 +6,108 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent, Message, PrivateMessageEvent
+from nonebot.adapters.onebot.v11.exception import ActionFailed
+from nonebot.exception import StopPropagation
+from nonebot.message import check_and_run_matcher
+
 import kanamibot.plugins.codex_gpt as codex_gpt
+from kanamibot.core import group_manager
 from kanamibot.plugins.codex_gpt.session import ImageSessionStore
 
 
 class CodexGPTCommandTest(unittest.IsolatedAsyncioTestCase):
+    async def test_image_command_access(self) -> None:
+        member_id, bot_id, superuser_id, qualified_superuser_id = 200, 100, 300, 400
+        config = SimpleNamespace(superusers={str(superuser_id), f"onebot:{qualified_superuser_id}"})
+        members_without_allowed_owner = [
+            {"user_id": member_id, "role": "owner"},
+            {"user_id": bot_id, "role": "admin"},
+            {"user_id": superuser_id, "role": "admin"},
+        ]
+        bot_owner = [{"user_id": bot_id, "role": "owner"}]
+        superuser_owner = [{"user_id": str(superuser_id), "role": "owner"}]
+        qualified_superuser_owner = [{"user_id": qualified_superuser_id, "role": "owner"}]
+        for text, group, sender, members, allowed in (
+            ("#image draw", False, superuser_id, None, True),
+            ("#image help", False, member_id, None, False),
+            ("#image draw", True, qualified_superuser_id, None, True),
+            ("#img draw", True, member_id, bot_owner, True),
+            ("#image draw", True, member_id, superuser_owner, True),
+            ("#image draw", True, member_id, qualified_superuser_owner, True),
+            ("#image clear", True, member_id, members_without_allowed_owner, False),
+            ("#image draw", True, member_id, ActionFailed(retcode=100), False),
+            ("#image draw", True, member_id, None, False),
+            ("ordinary message", True, member_id, None, False),
+        ):
+            with self.subTest(text=text, group=group, sender=sender, members=members):
+                adapter = SimpleNamespace(
+                    config=config,
+                    get_name=lambda: "OneBot V11",
+                    _call_api=AsyncMock(return_value=members),
+                )
+                if isinstance(members, ActionFailed):
+                    adapter._call_api.side_effect = members
+                bot = Bot(adapter, str(bot_id))
+                common = dict(
+                    time=0,
+                    self_id=bot_id,
+                    post_type="message",
+                    user_id=sender,
+                    message_id=1,
+                    message=Message(text),
+                    raw_message=text,
+                    font=0,
+                    sender={"user_id": sender},
+                )
+                if group:
+                    common["sender"]["role"] = (
+                        "owner" if members is members_without_allowed_owner else "member"
+                    )
+                    event = GroupMessageEvent(
+                        message_type="group", sub_type="normal", group_id=500, **common
+                    )
+                else:
+                    event = PrivateMessageEvent(message_type="private", sub_type="friend", **common)
+
+                with (
+                    patch.object(group_manager, "get_driver", return_value=adapter),
+                    patch.object(
+                        group_manager.group_config,
+                        "config",
+                        {"500": {"modules": {}, "blacklist": []}},
+                    ),
+                    patch.object(
+                        codex_gpt, "_download_event_images", AsyncMock(return_value=[])
+                    ) as download,
+                    patch.object(codex_gpt, "_run_image", AsyncMock()) as generate,
+                    patch.object(codex_gpt.image_store, "clear", AsyncMock()) as clear,
+                    patch.object(codex_gpt.codex_image, "finish", AsyncMock()) as finish,
+                ):
+                    try:
+                        await check_and_run_matcher(codex_gpt.codex_image, bot, event, {})
+                    except StopPropagation:
+                        pass
+
+                self.assertEqual(download.await_count, int(allowed))
+                self.assertEqual(generate.await_count, int(allowed))
+                clear.assert_not_awaited()
+                finish.assert_not_awaited()
+                if group and sender == member_id and text.startswith("#"):
+                    adapter._call_api.assert_awaited_once_with(
+                        bot, "get_group_member_list", group_id=500, no_cache=True
+                    )
+                else:
+                    adapter._call_api.assert_not_awaited()
+
     async def test_image_clear_starts_new_session_without_downloading_images(self) -> None:
         for command in ("clear", "reset"):
             with self.subTest(command=command):
                 event = SimpleNamespace(message_id=1, user_id=2)
                 with (
+                    patch.object(
+                        codex_gpt, "is_superuser_or_in_owned_group", AsyncMock(return_value=True)
+                    ),
                     patch.object(codex_gpt, "_extract_image_payload", return_value=command),
                     patch.object(codex_gpt, "_session_id", return_value="private:2"),
                     patch.object(

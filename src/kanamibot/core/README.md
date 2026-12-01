@@ -58,6 +58,8 @@ from ..core.image_wrappers import save_image
 - 群聊会检查 `data/group_manager.json` 中的用户黑名单和模块开关。
 - 未配置的模块默认启用。
 
+需要按群主身份限制命令时，可在命令处理函数开头调用 `check_perm.is_superuser_or_in_owned_group(bot, event)`。它允许超管本人，以及当前 Bot 或超管担任群主的群里的成员。
+
 ## 运行文件
 
 Core 运行时会在新仓库内使用这些路径：
