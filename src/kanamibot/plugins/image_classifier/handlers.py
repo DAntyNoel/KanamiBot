@@ -29,8 +29,12 @@ from nonebot_plugin_apscheduler import scheduler  # noqa: E402
 settings = get_plugin_config(Settings)
 service = ClassificationService(settings)
 driver = get_driver()
-driver.on_startup(service.start)
 driver.on_shutdown(service.stop)
+
+
+@driver.on_bot_connect
+async def start_image_classifier(bot: Bot) -> None:
+    service.start_after_connect()
 
 
 @event_preprocessor

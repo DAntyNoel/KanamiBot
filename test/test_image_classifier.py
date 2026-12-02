@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import tempfile
@@ -7,6 +8,7 @@ import unittest
 import weakref
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Event
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
@@ -529,6 +531,58 @@ class ImageInputsTest(unittest.IsolatedAsyncioTestCase):
 
 
 class ServiceTest(unittest.IsolatedAsyncioTestCase):
+    async def test_connection_buffers_images_once_and_shutdown_waits_for_scan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            service = ClassificationService(Settings(cache_dir=Path(tmp), queue_size=1))
+            classifier = fake_classifier()
+            classifier.provenance = Mock(return_value={})
+            scan_started = asyncio.Event()
+            release_scan = Event()
+            loop = asyncio.get_running_loop()
+
+            def scan():
+                loop.call_soon_threadsafe(scan_started.set)
+                if not release_scan.wait(timeout=5):
+                    raise TimeoutError("test did not release cache scan")
+
+            async def fake_images(*_args):
+                yield png_bytes(), {"image_index": 1}
+
+            with (
+                patch.object(service, "_restore_cache", side_effect=scan) as restore,
+                patch(
+                    "kanamibot.plugins.image_classifier.service.ImageClassifier",
+                    return_value=classifier,
+                ),
+                patch("kanamibot.plugins.image_classifier.service.message_images", fake_images),
+            ):
+                service.start_after_connect()
+                shutdown = None
+                try:
+                    await asyncio.wait_for(scan_started.wait(), timeout=5)
+                    service.start_after_connect()
+                    bot = Mock(self_id="100")
+                    job = ImageJob(bot, Message(), {"group_id": None, "message_id": 2})
+                    await service.submit(job)
+                    self.assertEqual(service.queue.qsize(), 1)
+                    self.assertIsNone(service.worker)
+                    shutdown = asyncio.create_task(service.stop())
+                    await asyncio.sleep(0)
+                    self.assertFalse(shutdown.done())
+                finally:
+                    release_scan.set()
+                    if shutdown is None:
+                        await service.stop()
+                    else:
+                        await shutdown
+
+            restore.assert_called_once()
+            self.assertEqual(service.queue.qsize(), 0)
+            self.assertEqual(len(list(Path(tmp).rglob("result.json"))), 1)
+            self.assertFalse(service.accepting)
+            self.assertIsNone(service.worker)
+            self.assertIsNone(service.client)
+
     async def test_worker_continues_after_failed_inference_and_drains_on_shutdown(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             service = ClassificationService(Settings(cache_dir=Path(tmp), queue_size=1))
@@ -577,7 +631,8 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         bot.get_group_info.assert_awaited_once_with(group_id=123)
 
     async def test_missing_models_do_not_start_worker_or_skip_cleanup(self) -> None:
-        service = ClassificationService(Settings())
+        service = ClassificationService(Settings(queue_size=1))
+        job = ImageJob(Mock(), Message(), {})
         with (
             patch.object(service.store, "cleanup", return_value=3) as cleanup,
             patch(
@@ -586,11 +641,15 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
             ),
             patch("kanamibot.plugins.image_classifier.service.logger") as log,
         ):
-            await service.start()
+            service.start_after_connect()
+            await service.submit(job)
+            await asyncio.wait_for(service.submit(job), timeout=5)
+            await service.stop()
         cleanup.assert_called_once()
         log.exception.assert_called_once()
         self.assertFalse(service.accepting)
         self.assertIsNone(service.worker)
+        self.assertEqual(service.queue.qsize(), 0)
 
     async def test_disabled_collection_still_cleans_up_on_start(self) -> None:
         service = ClassificationService(Settings(enabled=False))

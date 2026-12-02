@@ -33,9 +33,36 @@ class ClassificationService:
         self.worker: asyncio.Task | None = None
         self.client: httpx.AsyncClient | None = None
         self.accepting = False
+        self._startup_task: asyncio.Task[None] | None = None
+        self._stopping = False
         self._results: OrderedDict[str, Classification] = OrderedDict()
         self._download_failures = DownloadFailureReporter()
         self._group_names: OrderedDict[tuple[str, int], tuple[float, str | None]] = OrderedDict()
+
+    def start_after_connect(self) -> None:
+        if self._startup_task is None and not self._stopping:
+            self.accepting = self.settings.enabled
+            self._startup_task = asyncio.create_task(
+                self._initialize_after_connect(), name="image-classifier-startup"
+            )
+
+    async def _initialize_after_connect(self) -> None:
+        try:
+            await self.start()
+        except Exception:
+            logger.exception("[image_classifier] initialization after OneBot connection failed")
+        finally:
+            if self.worker is None:
+                self.accepting = False
+                pending = self.queue.qsize()
+                for _ in range(pending):
+                    self.queue.get_nowait()
+                    self.queue.task_done()
+                if pending:
+                    logger.warning(
+                        "[image_classifier] initialization failed; discarded {} queued messages",
+                        pending,
+                    )
 
     async def start(self) -> None:
         # Even a missing/broken model bundle must not stop retention cleanup.
@@ -54,9 +81,9 @@ class ClassificationService:
                 self.settings.model_dir,
             )
             return
-        self.client = httpx.AsyncClient(follow_redirects=True, timeout=30)
         await asyncio.to_thread(self._restore_cache)
-        self.accepting = True
+        self.client = httpx.AsyncClient(follow_redirects=True, timeout=30)
+        self.accepting = not self._stopping
         self.worker = asyncio.create_task(self._run(), name="group-image-classifier")
         logger.info("[image_classifier] CPU ONNX models ready; listening to group/private images")
 
@@ -85,6 +112,10 @@ class ClassificationService:
         }
 
     async def submit(self, job: ImageJob) -> None:
+        startup = self._startup_task
+        if self.accepting and self.queue.full() and startup is not None and not startup.done():
+            # A failed initialization won't start a worker to free queue capacity.
+            await asyncio.shield(startup)
         if self.accepting:
             # Backpressure instead of silently dropping images when the queue is full.
             await self.queue.put(job)
@@ -178,7 +209,10 @@ class ClassificationService:
         )
 
     async def stop(self) -> None:
+        self._stopping = True
         self.accepting = False
+        if self._startup_task is not None:
+            await self._startup_task
         if self.worker is not None:
             try:
                 await asyncio.wait_for(self.queue.join(), timeout=30)
