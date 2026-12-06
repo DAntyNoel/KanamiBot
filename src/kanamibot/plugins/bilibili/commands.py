@@ -7,12 +7,19 @@ from typing import Any
 
 from bilibili_api.user import name2uid
 from nonebot import on_command, on_regex
-from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent, Message, MessageSegment
+from nonebot.adapters.onebot.v11 import (
+    Bot,
+    GroupMessageEvent,
+    Message,
+    MessageEvent,
+    MessageSegment,
+)
 from nonebot.log import logger
 from nonebot.permission import SUPERUSER
 
 from kanamibot.core import LevelAdmin, check_permission, get_first_superuser
 from kanamibot.core.group_manager import ModuleRule
+from kanamibot.core.message_reactions import react_ok
 from kanamibot.core.timing import timed
 from kanamibot.core.utils.message_builder import build_forward_message
 
@@ -35,7 +42,7 @@ LAST_LOGIN_ATTEMPT = 0.0
 ADD_SUB_PATTERN = r"^(关注|add sub)\s+(\S+)\s*$"
 DEL_SUB_PATTERN = r"^(取关|del sub)\s+(\S+)\s*$"
 SUB_LIST_PATTERN = r"^(关注列表|sub list)\s*$"
-VIEW_DYNAMIC_PATTERN = r"^(查看动态|dynamic|view dynamic)\s+(\S+)\s*(\d*)$"
+VIEW_DYNAMIC_PATTERN = r"^(查看动态|查询动态|dynamic|view dynamic)\s+(\S+)\s*(\d*)$"
 
 
 @timed()
@@ -150,12 +157,12 @@ cmd_login = on_command("bili_login", permission=SUPERUSER, priority=1, block=Tru
 
 
 @cmd_login.handle()
-async def handle_login(bot: Bot) -> None:
+async def handle_login(bot: Bot, event: MessageEvent) -> None:
     if LOGIN_LOCK.locked():
         await cmd_login.finish("正在进行登录流程，请查看私聊或稍后再试。")
 
-    await cmd_login.send("开始获取登录二维码...")
     async with LOGIN_LOCK:
+        await react_ok(bot, event)
         await perform_login(bot)
 
 
@@ -172,6 +179,7 @@ async def handle_add_sub(bot: Bot, event: GroupMessageEvent) -> None:
         return
 
     target = match.group(2)
+    await react_ok(bot, event)
     uid = await resolve_uid(target)
     if uid is None:
         await add_sub.finish("无法找到该UP主，请检查UID或名称喵")
@@ -217,6 +225,7 @@ async def handle_del_sub(bot: Bot, event: GroupMessageEvent) -> None:
         return
 
     target = match.group(2)
+    await react_ok(bot, event)
     subscription = find_subscription(target)
     if not subscription:
         await del_sub.finish("本群没有关注这个UP主哦")
@@ -233,7 +242,8 @@ sub_list = on_regex(SUB_LIST_PATTERN, rule=ModuleRule("bilibili"), priority=5, b
 
 
 @sub_list.handle()
-async def handle_sub_list(event: GroupMessageEvent) -> None:
+async def handle_sub_list(bot: Bot, event: GroupMessageEvent) -> None:
+    await react_ok(bot, event)
     items = [
         f"{info['name']}({uid})"
         for uid, info in active_subscriptions().items()
@@ -250,9 +260,10 @@ manual_check_matcher = on_command("更新动态", rule=ModuleRule("bilibili"), p
 
 
 @manual_check_matcher.handle()
-async def handle_manual_check() -> None:
+async def handle_manual_check(bot: Bot, event: MessageEvent) -> None:
     from .jobs import check_bili_update
 
+    await react_ok(bot, event)
     logger.info("[Bilibili] Manual dynamic update requested.")
     await check_bili_update(suppress_initial=False)
     await manual_check_matcher.finish("动态更新检查完成。")
@@ -276,17 +287,14 @@ async def handle_view_dynamic(bot: Bot, event: GroupMessageEvent) -> None:
     if dynamic_index <= 0:
         await view_dynamic.finish("动态序号需要大于 0")
 
+    await react_ok(bot, event)
     uid = await resolve_uid(target)
     if uid is None:
         await view_dynamic.finish("未找到该UP主，请输入订阅列表中的名称或直接输入UID")
 
-    name = await resolve_display_name(uid, target)
     credential = await get_credential()
     if not credential:
         await view_dynamic.finish("Bot 未登录，无法查询动态")
-
-    receipt = await view_dynamic.send(f"正在查询 {name}({uid}) 的第 {dynamic_index} 条动态...")
-    message_id = receipt.get("message_id") if isinstance(receipt, dict) else None
 
     try:
         raw_dynamic = await query_dynamic(
@@ -313,9 +321,3 @@ async def handle_view_dynamic(bot: Bot, event: GroupMessageEvent) -> None:
     except Exception as exc:
         logger.exception("[Bilibili] Failed to query dynamic.")
         await view_dynamic.send(f"查询出错: {exc}")
-    finally:
-        if message_id is not None:
-            try:
-                await bot.delete_msg(message_id=message_id)
-            except Exception:
-                logger.debug("[Bilibili] Failed to recall dynamic query prompt.", exc_info=True)

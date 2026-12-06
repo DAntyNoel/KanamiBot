@@ -12,7 +12,7 @@ __plugin_meta__ = PluginMetadata(
         "取关 <UID|UP主名> / del sub <UID|UP主名>\n"
         "关注列表 / sub list\n"
         "更新动态\n"
-        "查看动态 <UID|订阅名> [序号] / dynamic <UID|订阅名> [序号]"
+        "查看动态 <UID|UP主名> [序号]（别名：查询动态 / dynamic / view dynamic）"
     ),
 )
 
