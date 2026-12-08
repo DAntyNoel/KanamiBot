@@ -10,6 +10,12 @@ import httpx
 OPEN_API_URL = "https://kqhub.win/v1/open"
 OPEN_API_TIMEOUT = 12.0
 OBJECT = dict[str, Any]
+MATCH_STATS = {
+    "kill_num": "kills",
+    "dead_num": "deaths",
+    "assists_num": "assists",
+    "damage": "damage",
+}
 
 
 class OpenAPIUnavailable(Exception):
@@ -322,61 +328,65 @@ def standings(data: OBJECT, player_id: str) -> OBJECT:
                     "fight_time": "duration",
                     "my_team": "team",
                     "result": "result",
-                    "scores": "scores",
-                    "kill_num": "kills",
-                    "dead_num": "deaths",
-                    "assists_num": "assists",
-                    "damage": "damage",
+                    "scores": "score",
                 },
             )
         )
+        row.update(alias(obj(item.get("stats")) or item, MATCH_STATS))
+        mode = item.get("mode")
+        if isinstance(mode, list):
+            mode = dict(zip(("game", "play", "room"), mode, strict=False))
         for key, short in (
             ("game_mode", "game"),
             ("play_mode", "play"),
             ("room_mode_type", "room"),
         ):
-            value = resource_id(item.get(key, obj(item.get("mode")).get(short)))
+            value = resource_id(item.get(key, obj(mode).get(short)))
             if value is not None:
                 row[key] = value
+        rank = item.get("rank")
+        if isinstance(rank, list) and len(rank) == 2 and all(type(score) is int for score in rank):
+            row["old_division_score"], row["divison_score"] = rank
         titles.append(row)
     if "next_url" not in data or (data["next_url"] and len(titles) != 20) or len(titles) > 20:
         raise OpenAPIUnavailable()
-    return {"player_id": player_id, "titles": titles, "has_next_page": bool(data["next_url"])}
+    # The live endpoint can omit a next link even when the next numbered page has data.
+    return {"player_id": player_id, "titles": titles}
 
 
 def match_detail(data: OBJECT, player_id: str, room_id: str) -> OBJECT:
     summary = obj(data.get("summary"))
     check_id(data.get("room_id", data.get("id", summary.get("room_id"))), room_id)
+    check_id(data.get("player_id"), player_id)
     players, stats = obj(data.get("players")), obj(data.get("stats"))
     if player_id not in players:
         raise OpenAPIUnavailable()
+    team_by_player = {}
+    for team in rows(data.get("teams")):
+        team_id = resource_id(team.get("id"))
+        members = team.get("players")
+        if team_id is None or not isinstance(members, list):
+            raise OpenAPIUnavailable()
+        for member in members:
+            member = str(member)
+            if member in team_by_player:
+                raise OpenAPIUnavailable()
+            team_by_player[member] = team_id
     result = []
     for identifier, player in players.items():
-        if not isinstance(player, dict):
+        if not isinstance(player, dict) or identifier not in team_by_player:
             raise OpenAPIUnavailable()
         performance = obj(stats.get(identifier))
-        team = resource_id(player.get("team_id", player.get("team")))
-        if team is None:
-            raise OpenAPIUnavailable()
         result.append(
             {
                 "player_id": identifier,
-                "team_id": team,
+                "team_id": team_by_player[identifier],
                 "nick": player.get("nick", player.get("nickname")),
                 "icon": resource_id(player.get("avatar")),
-                "final_role_id": resource_id(
-                    player.get("role_id", player.get("role", performance.get("role")))
-                ),
-                **alias(
-                    performance,
-                    {
-                        "kill_num": "kills",
-                        "dead_num": "deaths",
-                        "assists_num": "assists",
-                        "damage": "damage",
-                        "scores": "rating",
-                    },
-                ),
+                "final_role_id": resource_id(performance.get("final_role")),
+                "mvp": performance.get("mvp"),
+                "smvp": performance.get("svp"),
+                **alias(obj(performance.get("stats")), {**MATCH_STATS, "scores": "score"}),
             }
         )
     return {"room_id": room_id, "standings": {"players": result}}

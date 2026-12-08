@@ -79,12 +79,7 @@ async def fetch_standings_page(client: StrinovaClient, player_id: str, query: Qu
         if isinstance(data.get("bridge_enrichment"), dict):
             managed_rooms.update(str(row.get("room_id")) for row in titles if isinstance(row, dict))
         matches.extend(titles[offset : offset + query.limit + 1 - len(matches)])
-        if (
-            data.get("has_next_page") is False
-            or len(titles) < STANDINGS_BATCH_SIZE
-            or len(matches) > query.limit
-            or api_index >= 1000
-        ):
+        if len(titles) < STANDINGS_BATCH_SIZE or len(matches) > query.limit or api_index >= 1000:
             break
         api_index += 1
         offset = 0

@@ -356,7 +356,17 @@ class OpenAPITests(unittest.IsolatedAsyncioTestCase):
                 "stats": {"games": 10, "wins": 7},
             },
             player_path + "/matches": {
-                "items": [{"id": ROOM_ID, "result": "win", "kills": 12}],
+                "items": [
+                    {
+                        "id": ROOM_ID,
+                        "result": "win",
+                        "team": 2,
+                        "mode": [5, 2, 0],
+                        "score": [5, 9],
+                        "rank": [1400, 1420],
+                        "stats": {"kills": 12, "deaths": 7, "assists": 3, "damage": 1200.5},
+                    }
+                ],
                 "next_url": None,
             },
         }
@@ -400,8 +410,76 @@ class OpenAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report.sections["career"]["career_info"]["player"]["win_games"], 7)
         title = report.sections["standings"]["titles"][0]
         self.assertEqual(
-            (title["room_id"], title["kill_num"], match_row(title)["result"]), (ROOM_ID, 12, "胜利")
+            [title[key] for key in ("game_mode", "play_mode", "room_mode_type")], [5, 2, 0]
         )
+        row = match_row(title)
+        self.assertEqual(
+            (row["room_id"], row["result"], row["score"], row["kda"], row["change"]),
+            (ROOM_ID, "胜利", "9 : 5", "12 / 7 / 3", "+20"),
+        )
+
+    async def test_full_live_page_checks_for_more_even_without_next_url(self):
+        requested_pages = []
+
+        def handler(request):
+            self.assertEqual(request.url.host, "kqhub.win")
+            page = int(request.url.params["page"])
+            requested_pages.append(page)
+            first = 100 + (page - 1) * 20
+            items = [{"id": str(identifier)} for identifier in range(first, first + 20)]
+            return httpx.Response(200, json={"data": {"items": items, "next_url": None}})
+
+        async with StrinovaClient(
+            Settings(open_api_key="web-key"), transport=httpx.MockTransport(handler)
+        ) as client:
+            data = await fetch_standings_page(client, "123456", Query("玩家", limit=20))
+        self.assertEqual(requested_pages, [1, 2])
+        self.assertEqual(len(data["titles"]), 20)
+        self.assertTrue(data["has_more"])
+
+    async def test_web_match_detail_uses_the_roster_and_player_stats(self):
+        def handler(request):
+            self.assertEqual(request.url.host, "kqhub.win")
+            self.assertEqual(request.url.path, f"/v1/open/matches/{ROOM_ID}")
+            self.assertEqual(dict(request.url.params), {"player_id": "123456"})
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "room_id": ROOM_ID,
+                        "player_id": "123456",
+                        "players": {"123456": {"nick": PLAYER["nick"], "avatar": 31001183}},
+                        "teams": [{"id": "2", "side": 1, "players": ["123456"]}],
+                        "stats": {
+                            "123456": {
+                                "final_role": 101,
+                                "mvp": True,
+                                "svp": False,
+                                "stats": {
+                                    "kills": 12,
+                                    "deaths": 7,
+                                    "assists": 3,
+                                    "damage": 1200.5,
+                                    "score": 9.8,
+                                },
+                            }
+                        },
+                    }
+                },
+            )
+
+        async with StrinovaClient(
+            Settings(open_api_key="web-key"), transport=httpx.MockTransport(handler)
+        ) as client:
+            data = await client.match("123456", ROOM_ID)
+        player = data["standings"]["players"][0]
+        self.assertEqual(
+            (player["team_id"], player["final_role_id"], player["scores"]), (2, 101, 9.8)
+        )
+        self.assertEqual(
+            (player["kill_num"], player["dead_num"], player["assists_num"]), (12, 7, 3)
+        )
+        self.assertTrue(player["mvp"])
 
     async def test_web_quota_and_lan_business_failure_fall_back_in_order(self):
         requests = []
