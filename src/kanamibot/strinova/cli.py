@@ -46,6 +46,7 @@ async def run(args: argparse.Namespace) -> Path:
         browser_executable=args.browser_executable or configured.browser_executable,
         avatar_url_template=configured.avatar_url_template,
         api_key=configured.api_key,
+        open_api_key=configured.open_api_key,
     )
     target = query.target or ("赛季目录" if query.view == "seasons" else query.room_id)
     print(f"正在查询「{target}」的卡丘战绩……", flush=True)

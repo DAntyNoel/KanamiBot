@@ -293,17 +293,172 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private timeout", errors.getvalue())
 
 
+class OpenAPITests(unittest.IsolatedAsyncioTestCase):
+    async def test_historical_season_uses_web_catalog_and_preserves_requested_season(self):
+        def handler(request):
+            self.assertEqual(request.url.host, "kqhub.win")
+            path = request.url.path
+            if path == "/v1/open/me":
+                data = {"scopes": ["players:read", "career:read"]}
+            elif path == "/v1/open/players/123456":
+                data = {"id": "123456", "nickname": PLAYER["nick"]}
+            elif path == "/v1/open/seasons":
+                data = {
+                    "current_season": "11",
+                    "items": [
+                        {
+                            "id": "10",
+                            "name": "S10",
+                            "starts_at": "2020-01-01T00:00:00+08:00",
+                            "ends_at": "2020-02-01T00:00:00+08:00",
+                        }
+                    ],
+                }
+            else:
+                self.assertEqual(path, "/v1/open/players/123456/career")
+                self.assertEqual(request.url.params["season_id"], "10")
+                data = {
+                    "player_id": "123456",
+                    "season": {"id": "10"},
+                    "is_current": False,
+                    "modes": [{"mode": {"game": {"id": "5"}}, "stats": {"games": 9, "wins": 3}}],
+                }
+            return httpx.Response(200, json={"data": data})
+
+        async with StrinovaClient(
+            Settings(open_api_key="web-key"), transport=httpx.MockTransport(handler)
+        ) as client:
+            await client.check_health()
+            query = Query("123456", by_id=True, view="history", season_id=10)
+            report = await fetch_report(client, query)
+        self.assertFalse(report.warnings)
+        self.assertFalse(report.sections["season"]["is_current"])
+        self.assertEqual(
+            report.sections["history"]["battle_infos"],
+            [
+                {"game_mode": 5, "round": 9, "total_win_count": 3},
+            ],
+        )
+
+    async def test_overview_uses_web_responses_and_polls_the_existing_operation(self):
+        paths = []
+        player_path = "/v1/open/players/123456"
+        operation_path = "/v1/open/operations/test-operation"
+        replies = {
+            "/v1/open/players": {"items": [{"player_id": "123456", "nick": PLAYER["nick"]}]},
+            player_path: {"id": "123456", "nickname": PLAYER["nick"], "avatar": {"id": "31001183"}},
+            player_path + "/status": {"player_id": "123456", "online_status": {"id": "1"}},
+            operation_path: {"status": "complete"},
+            operation_path + "/result": {
+                "player_id": "123456",
+                "season": {"id": "11"},
+                "is_current": True,
+                "stats": {"games": 10, "wins": 7},
+            },
+            player_path + "/matches": {
+                "items": [{"id": ROOM_ID, "result": "win", "kills": 12}],
+                "next_url": None,
+            },
+        }
+
+        def handler(request):
+            self.assertEqual(request.url.host, "kqhub.win")
+            self.assertEqual(request.headers["Authorization"], "Bearer web-key")
+            self.assertNotIn("X-API-Key", request.headers)
+            path = request.url.path
+            paths.append(path)
+            if path == "/v1/open/players":
+                self.assertEqual(request.url.params["q"], PLAYER["nick"])
+            if path == player_path + "/matches":
+                self.assertEqual(dict(request.url.params), {"page": "1"})
+            if path == player_path + "/career":
+                return httpx.Response(
+                    202,
+                    headers={"Retry-After": "2"},
+                    json={
+                        "operation_id": "test-operation",
+                        "status_url": "https://other.test/unsafe",
+                    },
+                )
+            return httpx.Response(200, json={"data": replies[path], **replies[path]})
+
+        async with StrinovaClient(
+            Settings(open_api_key="web-key", api_key="bridge-key"),
+            transport=httpx.MockTransport(handler),
+        ) as client:
+            with patch(
+                "kanamibot.strinova.open_api.asyncio.sleep", new_callable=AsyncMock
+            ) as sleep:
+                report = await fetch_report(client, Query(PLAYER["nick"]))
+                sleep.assert_awaited_once_with(2)
+        self.assertEqual(paths.count(player_path + "/career"), 1)
+        self.assertEqual(
+            paths[3:6], [player_path + "/career", operation_path, operation_path + "/result"]
+        )
+        self.assertFalse(report.warnings)
+        self.assertEqual(report.profile["icon"], 31001183)
+        self.assertEqual(report.sections["career"]["career_info"]["player"]["win_games"], 7)
+        title = report.sections["standings"]["titles"][0]
+        self.assertEqual(
+            (title["room_id"], title["kill_num"], match_row(title)["result"]), (ROOM_ID, 12, "胜利")
+        )
+
+    async def test_web_quota_and_lan_business_failure_fall_back_in_order(self):
+        requests = []
+
+        def handler(request):
+            host, path = request.url.host, request.url.path
+            requests.append((host, path))
+            if host == "kqhub.win":
+                return httpx.Response(429, json={"code": "DAILY_QUOTA_EXCEEDED"})
+            self.assertNotIn("Authorization", request.headers)
+            self.assertEqual(request.headers["X-API-Key"], "bridge-key")
+            if path == "/health":
+                return httpx.Response(200, json={"ok": True})
+            if host == "10.38.20.220":
+                return httpx.Response(503)
+            return response({"friends": [PLAYER]})
+
+        async with StrinovaClient(
+            Settings(open_api_key="web-key", api_key="bridge-key"),
+            transport=httpx.MockTransport(handler),
+        ) as client:
+            self.assertEqual((await client.search(nick=PLAYER["nick"]))["friends"], [PLAYER])
+        self.assertEqual(
+            requests,
+            [
+                ("kqhub.win", "/v1/open/players"),
+                ("10.38.20.220", "/health"),
+                ("10.38.20.220", "/v1/friends/search"),
+                ("127.0.0.1", "/health"),
+                ("127.0.0.1", "/v1/friends/search"),
+            ],
+        )
+
+    async def test_privacy_response_does_not_try_another_source(self):
+        def handler(request):
+            self.assertEqual(request.url.host, "kqhub.win")
+            return httpx.Response(403, json={"code": "PLAYER_PRIVATE"})
+
+        async with StrinovaClient(
+            Settings(open_api_key="web-key"), transport=httpx.MockTransport(handler)
+        ) as client:
+            with self.assertRaisesRegex(APIError, "开启了隐私保护") as caught:
+                await client.standings("123456", 1, 0, 0, 0)
+        self.assertEqual(caught.exception.code, 8603)
+
+
 class HealthTests(unittest.IsolatedAsyncioTestCase):
-    async def test_local_priority_fallback_and_local_recovery(self):
+    async def test_lan_priority_fallback_and_lan_recovery(self):
         for configured in ("http://127.0.0.1:19080", "http://10.38.20.220:19080"):
             requests = []
-            state = {"local_ready": False}
+            state = {"lan_ready": False}
 
             def handler(request, requests=requests, state=state):
                 requests.append((request.url.host, request.url.path))
                 if request.url.path == "/health":
-                    if request.url.host == "127.0.0.1" and not state["local_ready"]:
-                        raise httpx.ConnectError("local offline", request=request)
+                    if request.url.host == "10.38.20.220" and not state["lan_ready"]:
+                        raise httpx.ConnectError("LAN offline", request=request)
                     return httpx.Response(200, json={"ok": True})
                 return response({"friends": [PLAYER]})
 
@@ -311,20 +466,20 @@ class HealthTests(unittest.IsolatedAsyncioTestCase):
                 Settings(base_url=configured), transport=httpx.MockTransport(handler)
             ) as client:
                 await client.search(nick="test")
-                state["local_ready"] = True
+                state["lan_ready"] = True
                 await client.search(nick="test")
             self.assertEqual(
                 requests,
                 [
-                    ("127.0.0.1", "/health"),
                     ("10.38.20.220", "/health"),
-                    ("10.38.20.220", "/v1/friends/search"),
                     ("127.0.0.1", "/health"),
                     ("127.0.0.1", "/v1/friends/search"),
+                    ("10.38.20.220", "/health"),
+                    ("10.38.20.220", "/v1/friends/search"),
                 ],
             )
 
-    async def test_default_local_health_uses_key_and_never_contacts_lan_when_ready(self):
+    async def test_default_lan_health_uses_key_and_never_contacts_local_when_ready(self):
         requests = []
 
         def handler(request):
@@ -336,7 +491,7 @@ class HealthTests(unittest.IsolatedAsyncioTestCase):
         ) as client:
             await client.check_health()
         self.assertEqual(len(requests), 1)
-        self.assertEqual(str(requests[0].url), "http://127.0.0.1:19080/health")
+        self.assertEqual(str(requests[0].url), "http://10.38.20.220:19080/health")
         self.assertEqual(requests[0].headers["X-API-Key"], "test-key")
 
     async def test_both_endpoints_fail_within_existing_retry_budget(self):
@@ -351,7 +506,7 @@ class HealthTests(unittest.IsolatedAsyncioTestCase):
                 await client.check_health()
         self.assertEqual(
             [request.url.host for request in requests],
-            ["127.0.0.1", "10.38.20.220"] * 5,
+            ["10.38.20.220", "127.0.0.1"] * 5,
         )
         delays = [call.args[0] for call in self.sleep.await_args_list]
         self.assertEqual(delays, [5, 10, 20, 40])

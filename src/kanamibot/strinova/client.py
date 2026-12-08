@@ -11,6 +11,7 @@ import httpx
 
 from kanamibot.core.timing import timed
 
+from .open_api import OPEN_API_URL, OpenAPI, OpenAPIPrivate, OpenAPIUnavailable
 from .query import QueryError, numeric_id
 
 DEFAULT_API_URL = "http://127.0.0.1:19080"
@@ -46,6 +47,7 @@ class Settings:
     browser_executable: str | None = None
     avatar_url_template: str = DEFAULT_AVATAR_URL_TEMPLATE
     api_key: str = field(default="", repr=False)
+    open_api_key: str = field(default="", repr=False)
 
     def __post_init__(self) -> None:
         parsed = urlsplit(self.base_url)
@@ -57,6 +59,8 @@ class Settings:
             raise QueryError("API 超时必须为 1–120 秒。")
         if any(ord(char) < 32 or ord(char) > 126 for char in self.api_key):
             raise QueryError("STRINOVA_API_KEY 必须为不含控制字符的 ASCII 文本。")
+        if any(not 33 <= ord(char) <= 126 for char in self.open_api_key):
+            raise QueryError("STRINOVA_OPEN_API_KEY 必须为不含空白和控制字符的 ASCII 文本。")
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -65,6 +69,7 @@ class Settings:
                 base_url=os.getenv("STRINOVA_API_URL", DEFAULT_API_URL).rstrip("/"),
                 timeout=float(os.getenv("STRINOVA_API_TIMEOUT", "90")),
                 api_key=os.getenv("STRINOVA_API_KEY", ""),
+                open_api_key=os.getenv("STRINOVA_OPEN_API_KEY", "").strip(),
                 browser_channel=os.getenv("STRINOVA_BROWSER_CHANNEL") or None,
                 browser_executable=os.getenv("STRINOVA_BROWSER_EXECUTABLE") or None,
                 avatar_url_template=os.getenv("STRINOVA_AVATAR_URL_TEMPLATE")
@@ -77,10 +82,12 @@ class Settings:
 class StrinovaClient:
     def __init__(self, settings: Settings, *, transport: httpx.AsyncBaseTransport | None = None):
         base_url = settings.base_url.rstrip("/")
-        self.api_urls = (
-            (DEFAULT_API_URL, LAN_API_URL)
-            if base_url in (DEFAULT_API_URL, LAN_API_URL)
-            else (base_url,)
+        use_default_sources = base_url in (DEFAULT_API_URL, LAN_API_URL, OPEN_API_URL)
+        self.api_urls = (LAN_API_URL, DEFAULT_API_URL) if use_default_sources else (base_url,)
+        self.open_api = (
+            OpenAPI(settings.open_api_key, settings.timeout, transport=transport)
+            if use_default_sources and settings.open_api_key
+            else None
         )
         # Local/LAN API requests must not inherit HTTP_PROXY/HTTPS_PROXY.
         self.http = httpx.AsyncClient(
@@ -97,25 +104,32 @@ class StrinovaClient:
 
     async def __aexit__(self, *_: object) -> None:
         await self.http.aclose()
+        if self.open_api is not None:
+            await self.open_api.http.aclose()
 
     @timed()
     async def check_health(self) -> None:
+        if self.open_api is not None:
+            try:
+                await self.open_api.check_health()
+            except OpenAPIUnavailable:
+                pass
+            else:
+                return
+        await self._select_bridge()
+
+    async def _select_bridge(self) -> str:
         # Four exponential waits (75s) plus five checks (at most 25s) stay under two minutes.
         for attempt in range(HEALTH_CHECK_ATTEMPTS):
-            try:
-                for index, base_url in enumerate(self.api_urls):
-                    try:
-                        await self._check_health_once(base_url)
-                    except ServiceUnavailable:
-                        if index == len(self.api_urls) - 1:
-                            raise
-                    else:
-                        self.http.base_url = base_url + "/"
-                        return
-            except ServiceUnavailable:
-                if attempt == HEALTH_CHECK_ATTEMPTS - 1:
-                    raise
-            await asyncio.sleep(HEALTH_RETRY_DELAY_SECONDS * 2**attempt)
+            for base_url in self.api_urls:
+                try:
+                    await self._check_health_once(base_url)
+                except ServiceUnavailable:
+                    continue
+                return base_url
+            if attempt < HEALTH_CHECK_ATTEMPTS - 1:
+                await asyncio.sleep(HEALTH_RETRY_DELAY_SECONDS * 2**attempt)
+        raise ServiceUnavailable()
 
     @timed()
     async def _check_health_once(self, base_url: str) -> None:
@@ -142,9 +156,19 @@ class StrinovaClient:
     async def get(
         self, path: str, *, allow_missing_code: bool = False, **params: int | str
     ) -> dict[str, Any]:
-        await self.check_health()
+        path = path.lstrip("/")
+        if self.open_api is not None:
+            try:
+                data = await self.open_api.query(path, params)
+            except OpenAPIPrivate as exc:
+                raise APIError("开启了隐私保护", code=8603) from exc
+            except OpenAPIUnavailable:
+                pass
+            else:
+                if data is not None:
+                    return data
         try:
-            response = await self.http.get(path.lstrip("/"), params=params)
+            response = await self._get_bridge(path, params)
             if response.status_code == 503:
                 try:
                     payload = response.json()
@@ -195,6 +219,31 @@ class StrinovaClient:
         if not (allow_missing_code and "code" not in data) and (type(code) is not int or code != 0):
             raise APIError(f"数据暂不可用或未公开（业务代码 {code}）。", code=code)
         return data
+
+    async def _get_bridge(self, path: str, params: dict[str, int | str]) -> httpx.Response:
+        base_url = await self._select_bridge()
+        try:
+            response = await self.http.get(f"{base_url}/{path}", params=params)
+        except httpx.RequestError:
+            local = await self._ready_local_fallback(base_url)
+            if local is None:
+                raise
+        else:
+            if response.status_code not in (408, 429, 500, 502, 503, 504):
+                return response
+            local = await self._ready_local_fallback(base_url)
+            if local is None:
+                return response
+        return await self.http.get(f"{local}/{path}", params=params)
+
+    async def _ready_local_fallback(self, base_url: str) -> str | None:
+        if self.api_urls == (LAN_API_URL, DEFAULT_API_URL) and base_url == LAN_API_URL:
+            try:
+                await self._check_health_once(DEFAULT_API_URL)
+            except APIError:
+                return None
+            return DEFAULT_API_URL
+        return None
 
     @timed()
     async def me(self) -> dict:

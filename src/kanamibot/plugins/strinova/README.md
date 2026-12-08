@@ -51,8 +51,9 @@ uv run python scripts/query_strinova.py "咕谷酱" --view match --room-id 75102
 
 | 配置 | 默认值 | 用途 |
 | --- | --- | --- |
-| `STRINOVA_API_URL` | `http://127.0.0.1:19080` | 优先本地，不可用时回退 `http://10.38.20.220:19080`；配置上述任一地址均按此顺序尝试，其他自定义地址只使用指定地址。不能加 `/v1` |
-| `STRINOVA_API_KEY` | 空 | 上游启用鉴权时使用的 `X-API-Key`，同时用于 `/health` |
+| `STRINOVA_API_URL` | `http://127.0.0.1:19080` | 内置来源优先级为网页 `https://kqhub.win/v1/open` → 内网 `http://10.38.20.220:19080` → 本地 `http://127.0.0.1:19080`。配置任一内置地址均按此顺序尝试。其他自定义地址只使用指定的桥接服务根地址。 |
+| `STRINOVA_OPEN_API_KEY` | 空 | 网页来源专用 Bearer 密钥。可在 [KQHub 设置](https://kqhub.win/settings/api-keys) 生成，启用 `players:read`、`career:read`、`matches:read`。留空时直接从内网开始。 |
+| `STRINOVA_API_KEY` | 空 | 桥接服务的 `X-API-Key`，同时用于 `/health` |
 | `STRINOVA_API_TIMEOUT` | `90` | 单次请求超时秒数，1–120；覆盖上游排队和执行预算 |
 | `STRINOVA_BROWSER_CHANNEL` | 空 | `chrome` 或 `msedge`；空值使用 Playwright Chromium |
 | `STRINOVA_BROWSER_EXECUTABLE` | 空 | 明确指定浏览器可执行文件，优先于 channel |
@@ -241,12 +242,9 @@ HTML 内嵌图片与字体，截图阶段无需访问网络。
 
 ## 服务健康检查
 
-Bot 的全部战绩命令（含帮助入口）以及本地脚本在查询前请求 API 根地址的 `/health`。
-每个后续数据请求也会先复查健康状态。单次检查超时为 5 秒，若 API 配置超时更短，则采用更短值。
-首次立即检查，失败后依次等待 5、10、20、40 秒再试，最多检查 5 次；任意一次成功即继续查询。
-等待和请求耗时合计最多约 100 秒，控制在 2 分钟内；只有 5 次全部失败才判定服务不可用。
-只有 HTTP 请求成功、响应为 JSON 对象且 `ok=true` 才允许查询；响应中的 `hooked`、
-`lua_ready`、`game_tick_seen` 如明确为 `false`，也视为游戏桥接不可用。
+群聊战绩命令入口和报告完成前会检查已配置的网页来源 `/v1/open/me`，失败时检查桥接服务的 `/health`。网页业务接口直接请求，单次网页查询（含异步续取）最多等待 12 秒，受配置超时和查询总时限约束。
+
+每次桥接业务请求前先检查桥接服务。每轮健康检查最多 5 秒，内网和本地共享这一预算。首次立即检查，失败后依次等待 5、10、20、40 秒再试，最多 5 轮，合计约 100 秒。桥接 `/health` 需要返回 JSON 对象及 `ok=true`，`hooked`、`lua_ready`、`game_tick_seen` 中任一字段明确为 `false` 时视为不可用。
 
 健康检查连续 5 次失败时暂停本次查询，不再请求玩家接口或生成图片，提示服务暂不可用。
 查询过程中复查也使用相同重试逻辑，连续 5 次失败才终止查询，不输出部分结果。
@@ -256,7 +254,9 @@ Bot 的全部战绩命令（含帮助入口）以及本地脚本在查询前请�
 
 ## 接口与数据处理
 
-客户端完整覆盖以下 GET 路由：
+网页来源支持玩家搜索和资料、状态、赛季目录、当前和历史赛季生涯、实时对局列表和单局详情。网页遇到限额、鉴权、上游故障或无法转换的回包时回退。网页明确返回玩家隐私保护时，直接沿用隐私提示。录像、结构化名片、游戏资源和现有排行榜命令由桥接服务提供。网页接口见 [KQHub 开放战绩 API](https://docs.kqhub.win/api/)。
+
+客户端覆盖以下桥接 GET 路由：
 
 - `/v1/friends/search?nick=...`、`/v1/friends/search?player_id=...`
 - `/v1/players/{player_id}`、`/status`、`/career`、`/card`

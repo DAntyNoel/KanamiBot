@@ -258,6 +258,9 @@ def mode_name(row: dict) -> str:
 
 
 def match_result(row: dict) -> tuple[str, str]:
+    result = row.get("result")
+    if isinstance(result, str) and result in ("win", "loss", "draw"):
+        return {"win": "胜利", "loss": "失败", "draw": "平局"}[result], result
     winners = row.get("winner_team")
     if isinstance(winners, list) and row.get("my_team") is not None:
         if not winners:
@@ -347,7 +350,9 @@ def report_context(report: Report) -> dict:
     mode_rows = objects(stats.get("battle_infos"))
     if query.game_mode and query.view in ("career", "history"):
         mode_rows = [row for row in mode_rows if row.get("game_mode") == query.game_mode]
-    total, wins = profile.get("total_games"), profile.get("win_games")
+    career_player = dictionary(career.get("player"))
+    total = profile.get("total_games", career_player.get("total_games"))
+    wins = profile.get("win_games", career_player.get("win_games"))
     win_rate = (
         wins / total if isinstance(total, int) and total > 0 and isinstance(wins, int) else None
     )
@@ -480,7 +485,7 @@ def report_context(report: Report) -> dict:
         ("对局数", number(total)),
         ("胜率", percent(win_rate)),
         ("胜场", number(wins)),
-        ("MVP数", number(profile.get("mvp_count"))),
+        ("MVP数", number(profile.get("mvp_count", career_player.get("mvp_count")))),
     ]
     if query.view == "overview":
         metrics.extend(
