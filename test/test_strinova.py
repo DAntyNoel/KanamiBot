@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 from PIL import Image
+from strinova_mux import mux_client
 
 from kanamibot.strinova.avatar import AvatarError, image_data_uri, load_avatar
 from kanamibot.strinova.client import APIError, ServiceUnavailable, Settings, StrinovaClient
@@ -32,13 +33,13 @@ def response(data: dict) -> httpx.Response:
     return httpx.Response(200, json={"ok": True, "data": {"code": 0, **data}})
 
 
-def healthy_transport(handler) -> httpx.MockTransport:
+def healthy_handler(handler):
     def route(request):
         if request.url.path == "/health":
             return httpx.Response(200, json={"ok": True})
         return handler(request)
 
-    return httpx.MockTransport(route)
+    return route
 
 
 class QueryTests(unittest.TestCase):
@@ -140,11 +141,11 @@ class QueryTests(unittest.TestCase):
             with self.subTest(text=text), self.assertRaises(QueryError):
                 parse_query(text)
 
-    def test_settings_reject_bad_urls_and_nonfinite_timeout(self):
+    def test_settings_reject_bad_ports_and_nonfinite_timeout(self):
         for values in (
-            {"base_url": "file:///tmp/x"},
+            {"local_mux_port": 0},
             {"timeout": float("nan")},
-            {"base_url": "http://secret@example.org"},
+            {"local_mux_port": 65536},
             {"timeout": 0},
         ):
             with self.subTest(values=values), self.assertRaises(QueryError):
@@ -159,7 +160,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             requests.append(request)
             return response({})
 
-        async with StrinovaClient(Settings(), transport=healthy_transport(handler)) as client:
+        async with mux_client(healthy_handler(handler), Settings(timeout=1)) as client:
             await client.search(nick="测试玩家 & ?")
             await client.search(player_id="123456")
             await client.profile("123456")
@@ -200,16 +201,16 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             [],
         ):
             with self.subTest(payload=payload):
-                transport = healthy_transport(
+                transport = healthy_handler(
                     lambda _, payload=payload: httpx.Response(200, json=payload)
                 )
-                async with StrinovaClient(Settings(), transport=transport) as client:
+                async with mux_client(transport) as client:
                     with self.assertRaises(APIError):
                         await client.history("123456", 25)
 
     async def test_timeout_http_error_and_html_have_readable_failures(self):
-        def timeout(request):
-            raise httpx.ReadTimeout("internal error", request=request)
+        async def timeout(_):
+            await asyncio.Future()
 
         for handler, expected in (
             (timeout, "API 请求超时，请稍后重试。"),
@@ -226,13 +227,30 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                 "API 返回了非 JSON 数据。",
             ),
         ):
-            async with StrinovaClient(Settings(), transport=healthy_transport(handler)) as client:
+            async with mux_client(healthy_handler(handler), Settings(timeout=1)) as client:
                 with self.subTest(expected=expected), self.assertRaises(APIError) as caught:
                     await client.profile("123456")
                 self.assertEqual(str(caught.exception), expected)
 
-    async def test_pending_bridge_error_is_explained_without_leaking_stack_trace(self):
-        transport = healthy_transport(
+    async def test_cancelled_request_reconnects_before_next_query(self):
+        started = asyncio.Event()
+
+        async def handler(request):
+            if not started.is_set():
+                started.set()
+                await asyncio.Future()
+            return response({"friend": PLAYER})
+
+        async with mux_client(healthy_handler(handler)) as client:
+            pending = asyncio.create_task(client.profile("123456"))
+            await asyncio.wait_for(started.wait(), timeout=2)
+            pending.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await pending
+            self.assertEqual(await client.profile("123456"), {"code": 0, "friend": PLAYER})
+
+    async def test_pending_game_query_is_explained_without_leaking_stack_trace(self):
+        transport = healthy_handler(
             lambda _: httpx.Response(
                 200,
                 json={
@@ -241,7 +259,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                 },
             )
         )
-        async with StrinovaClient(Settings(), transport=transport) as client:
+        async with mux_client(transport) as client:
             with self.assertRaisesRegex(APIError, "仍在处理中") as caught:
                 await client.career("123456")
         self.assertNotIn("private trace", str(caught.exception))
@@ -293,306 +311,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private timeout", errors.getvalue())
 
 
-class OpenAPITests(unittest.IsolatedAsyncioTestCase):
-    async def test_historical_season_uses_web_catalog_and_preserves_requested_season(self):
-        def handler(request):
-            self.assertEqual(request.url.host, "kqhub.win")
-            path = request.url.path
-            if path == "/v1/open/me":
-                data = {"scopes": ["players:read", "career:read"]}
-            elif path == "/v1/open/players/123456":
-                data = {"id": "123456", "nickname": PLAYER["nick"]}
-            elif path == "/v1/open/seasons":
-                data = {
-                    "current_season": "11",
-                    "items": [
-                        {
-                            "id": "10",
-                            "name": "S10",
-                            "starts_at": "2020-01-01T00:00:00+08:00",
-                            "ends_at": "2020-02-01T00:00:00+08:00",
-                        }
-                    ],
-                }
-            else:
-                self.assertEqual(path, "/v1/open/players/123456/career")
-                self.assertEqual(request.url.params["season_id"], "10")
-                data = {
-                    "player_id": "123456",
-                    "season": {"id": "10"},
-                    "is_current": False,
-                    "modes": [{"mode": {"game": {"id": "5"}}, "stats": {"games": 9, "wins": 3}}],
-                }
-            return httpx.Response(200, json={"data": data})
-
-        async with StrinovaClient(
-            Settings(open_api_key="web-key"), transport=httpx.MockTransport(handler)
-        ) as client:
-            await client.check_health()
-            query = Query("123456", by_id=True, view="history", season_id=10)
-            report = await fetch_report(client, query)
-        self.assertFalse(report.warnings)
-        self.assertFalse(report.sections["season"]["is_current"])
-        self.assertEqual(
-            report.sections["history"]["battle_infos"],
-            [
-                {"game_mode": 5, "round": 9, "total_win_count": 3},
-            ],
-        )
-
-    async def test_overview_uses_web_responses_and_polls_the_existing_operation(self):
-        paths = []
-        player_path = "/v1/open/players/123456"
-        operation_path = "/v1/open/operations/test-operation"
-        replies = {
-            "/v1/open/players": {"items": [{"player_id": "123456", "nick": PLAYER["nick"]}]},
-            player_path: {"id": "123456", "nickname": PLAYER["nick"], "avatar": {"id": "31001183"}},
-            player_path + "/status": {"player_id": "123456", "online_status": {"id": "1"}},
-            operation_path: {"status": "complete"},
-            operation_path + "/result": {
-                "player_id": "123456",
-                "season": {"id": "11"},
-                "is_current": True,
-                "stats": {"games": 10, "wins": 7},
-            },
-            player_path + "/matches": {
-                "items": [
-                    {
-                        "id": ROOM_ID,
-                        "result": "win",
-                        "team": 2,
-                        "mode": [5, 2, 0],
-                        "score": [5, 9],
-                        "rank": [1400, 1420],
-                        "stats": {"kills": 12, "deaths": 7, "assists": 3, "damage": 1200.5},
-                    }
-                ],
-                "next_url": None,
-            },
-        }
-
-        def handler(request):
-            self.assertEqual(request.url.host, "kqhub.win")
-            self.assertEqual(request.headers["Authorization"], "Bearer web-key")
-            self.assertNotIn("X-API-Key", request.headers)
-            path = request.url.path
-            paths.append(path)
-            if path == "/v1/open/players":
-                self.assertEqual(request.url.params["q"], PLAYER["nick"])
-            if path == player_path + "/matches":
-                self.assertEqual(dict(request.url.params), {"page": "1"})
-            if path == player_path + "/career":
-                return httpx.Response(
-                    202,
-                    headers={"Retry-After": "2"},
-                    json={
-                        "operation_id": "test-operation",
-                        "status_url": "https://other.test/unsafe",
-                    },
-                )
-            return httpx.Response(200, json={"data": replies[path], **replies[path]})
-
-        async with StrinovaClient(
-            Settings(open_api_key="web-key", api_key="bridge-key"),
-            transport=httpx.MockTransport(handler),
-        ) as client:
-            with patch(
-                "kanamibot.strinova.open_api.asyncio.sleep", new_callable=AsyncMock
-            ) as sleep:
-                report = await fetch_report(client, Query(PLAYER["nick"]))
-                sleep.assert_awaited_once_with(2)
-        self.assertEqual(paths.count(player_path + "/career"), 1)
-        self.assertEqual(
-            paths[3:6], [player_path + "/career", operation_path, operation_path + "/result"]
-        )
-        self.assertFalse(report.warnings)
-        self.assertEqual(report.profile["icon"], 31001183)
-        self.assertEqual(report.sections["career"]["career_info"]["player"]["win_games"], 7)
-        title = report.sections["standings"]["titles"][0]
-        self.assertEqual(
-            [title[key] for key in ("game_mode", "play_mode", "room_mode_type")], [5, 2, 0]
-        )
-        row = match_row(title)
-        self.assertEqual(
-            (row["room_id"], row["result"], row["score"], row["kda"], row["change"]),
-            (ROOM_ID, "胜利", "9 : 5", "12 / 7 / 3", "+20"),
-        )
-
-    async def test_full_live_page_checks_for_more_even_without_next_url(self):
-        requested_pages = []
-
-        def handler(request):
-            self.assertEqual(request.url.host, "kqhub.win")
-            page = int(request.url.params["page"])
-            requested_pages.append(page)
-            first = 100 + (page - 1) * 20
-            items = [{"id": str(identifier)} for identifier in range(first, first + 20)]
-            return httpx.Response(200, json={"data": {"items": items, "next_url": None}})
-
-        async with StrinovaClient(
-            Settings(open_api_key="web-key"), transport=httpx.MockTransport(handler)
-        ) as client:
-            data = await fetch_standings_page(client, "123456", Query("玩家", limit=20))
-        self.assertEqual(requested_pages, [1, 2])
-        self.assertEqual(len(data["titles"]), 20)
-        self.assertTrue(data["has_more"])
-
-    async def test_web_match_detail_uses_the_roster_and_player_stats(self):
-        def handler(request):
-            self.assertEqual(request.url.host, "kqhub.win")
-            self.assertEqual(request.url.path, f"/v1/open/matches/{ROOM_ID}")
-            self.assertEqual(dict(request.url.params), {"player_id": "123456"})
-            return httpx.Response(
-                200,
-                json={
-                    "data": {
-                        "room_id": ROOM_ID,
-                        "player_id": "123456",
-                        "players": {"123456": {"nick": PLAYER["nick"], "avatar": 31001183}},
-                        "teams": [{"id": "2", "side": 1, "players": ["123456"]}],
-                        "stats": {
-                            "123456": {
-                                "final_role": 101,
-                                "mvp": True,
-                                "svp": False,
-                                "stats": {
-                                    "kills": 12,
-                                    "deaths": 7,
-                                    "assists": 3,
-                                    "damage": 1200.5,
-                                    "score": 9.8,
-                                },
-                            }
-                        },
-                    }
-                },
-            )
-
-        async with StrinovaClient(
-            Settings(open_api_key="web-key"), transport=httpx.MockTransport(handler)
-        ) as client:
-            data = await client.match("123456", ROOM_ID)
-        player = data["standings"]["players"][0]
-        self.assertEqual(
-            (player["team_id"], player["final_role_id"], player["scores"]), (2, 101, 9.8)
-        )
-        self.assertEqual(
-            (player["kill_num"], player["dead_num"], player["assists_num"]), (12, 7, 3)
-        )
-        self.assertTrue(player["mvp"])
-
-    async def test_web_quota_and_lan_business_failure_fall_back_in_order(self):
-        requests = []
-
-        def handler(request):
-            host, path = request.url.host, request.url.path
-            requests.append((host, path))
-            if host == "kqhub.win":
-                return httpx.Response(429, json={"code": "DAILY_QUOTA_EXCEEDED"})
-            self.assertNotIn("Authorization", request.headers)
-            self.assertEqual(request.headers["X-API-Key"], "bridge-key")
-            if path == "/health":
-                return httpx.Response(200, json={"ok": True})
-            if host == "10.38.20.220":
-                return httpx.Response(503)
-            return response({"friends": [PLAYER]})
-
-        async with StrinovaClient(
-            Settings(open_api_key="web-key", api_key="bridge-key"),
-            transport=httpx.MockTransport(handler),
-        ) as client:
-            self.assertEqual((await client.search(nick=PLAYER["nick"]))["friends"], [PLAYER])
-        self.assertEqual(
-            requests,
-            [
-                ("kqhub.win", "/v1/open/players"),
-                ("10.38.20.220", "/health"),
-                ("10.38.20.220", "/v1/friends/search"),
-                ("127.0.0.1", "/health"),
-                ("127.0.0.1", "/v1/friends/search"),
-            ],
-        )
-
-    async def test_privacy_response_does_not_try_another_source(self):
-        def handler(request):
-            self.assertEqual(request.url.host, "kqhub.win")
-            return httpx.Response(403, json={"code": "PLAYER_PRIVATE"})
-
-        async with StrinovaClient(
-            Settings(open_api_key="web-key"), transport=httpx.MockTransport(handler)
-        ) as client:
-            with self.assertRaisesRegex(APIError, "开启了隐私保护") as caught:
-                await client.standings("123456", 1, 0, 0, 0)
-        self.assertEqual(caught.exception.code, 8603)
-
-
 class HealthTests(unittest.IsolatedAsyncioTestCase):
-    async def test_lan_priority_fallback_and_lan_recovery(self):
-        for configured in ("http://127.0.0.1:19080", "http://10.38.20.220:19080"):
-            requests = []
-            state = {"lan_ready": False}
-
-            def handler(request, requests=requests, state=state):
-                requests.append((request.url.host, request.url.path))
-                if request.url.path == "/health":
-                    if request.url.host == "10.38.20.220" and not state["lan_ready"]:
-                        raise httpx.ConnectError("LAN offline", request=request)
-                    return httpx.Response(200, json={"ok": True})
-                return response({"friends": [PLAYER]})
-
-            async with StrinovaClient(
-                Settings(base_url=configured), transport=httpx.MockTransport(handler)
-            ) as client:
-                await client.search(nick="test")
-                state["lan_ready"] = True
-                await client.search(nick="test")
-            self.assertEqual(
-                requests,
-                [
-                    ("10.38.20.220", "/health"),
-                    ("127.0.0.1", "/health"),
-                    ("127.0.0.1", "/v1/friends/search"),
-                    ("10.38.20.220", "/health"),
-                    ("10.38.20.220", "/v1/friends/search"),
-                ],
-            )
-
-    async def test_default_lan_health_uses_key_and_never_contacts_local_when_ready(self):
-        requests = []
-
-        def handler(request):
-            requests.append(request)
-            return httpx.Response(200, json={"ok": True})
-
-        async with StrinovaClient(
-            Settings(api_key="test-key"), transport=httpx.MockTransport(handler)
-        ) as client:
-            await client.check_health()
-        self.assertEqual(len(requests), 1)
-        self.assertEqual(str(requests[0].url), "http://10.38.20.220:19080/health")
-        self.assertEqual(requests[0].headers["X-API-Key"], "test-key")
-
-    async def test_both_endpoints_fail_within_existing_retry_budget(self):
-        requests = []
-
-        def handler(request):
-            requests.append(request)
-            return httpx.Response(503)
-
-        async with StrinovaClient(Settings(), transport=httpx.MockTransport(handler)) as client:
-            with self.assertRaises(ServiceUnavailable):
-                await client.check_health()
-        self.assertEqual(
-            [request.url.host for request in requests],
-            ["10.38.20.220", "127.0.0.1"] * 5,
-        )
-        delays = [call.args[0] for call in self.sleep.await_args_list]
-        self.assertEqual(delays, [5, 10, 20, 40])
-        self.assertLessEqual(
-            sum(delays) + sum(request.extensions["timeout"]["read"] for request in requests),
-            120,
-        )
-
     async def asyncSetUp(self):
         sleep_patch = patch("kanamibot.strinova.client.asyncio.sleep", new_callable=AsyncMock)
         self.sleep = sleep_patch.start()
@@ -606,9 +325,7 @@ class HealthTests(unittest.IsolatedAsyncioTestCase):
                 paths.append(request.url.path)
                 return httpx.Response(503)
 
-            async with StrinovaClient(
-                Settings(base_url="http://api.test"), transport=httpx.MockTransport(handler)
-            ) as client:
+            async with mux_client(handler) as client:
                 with self.subTest(view=view), self.assertRaises(ServiceUnavailable):
                     await fetch_report(client, Query("测试玩家", view=view, room_id=ROOM_ID))
             self.assertEqual(paths, ["/health"] * 5)
@@ -623,12 +340,10 @@ class HealthTests(unittest.IsolatedAsyncioTestCase):
             {"ok": True, "lua_ready": False},
             {"ok": True, "game_tick_seen": False},
         ):
-            transport = httpx.MockTransport(
-                lambda _, payload=payload: httpx.Response(200, json=payload)
-            )
-            async with StrinovaClient(
-                Settings(base_url="http://api.test"), transport=transport
-            ) as client:
+            def handler(_, payload=payload):
+                return httpx.Response(200, json=payload)
+
+            async with mux_client(handler) as client:
                 with self.subTest(payload=payload), self.assertRaises(ServiceUnavailable):
                     await client.check_health()
 
@@ -636,13 +351,12 @@ class HealthTests(unittest.IsolatedAsyncioTestCase):
         def disconnected(request):
             raise httpx.ConnectError("internal trace", request=request)
 
-        def timeout(request):
-            raise httpx.ReadTimeout("internal trace", request=request)
+        async def timeout(_):
+            await asyncio.Future()
 
         for handler in (disconnected, timeout, lambda _: httpx.Response(200, text="<html>")):
-            async with StrinovaClient(
-                Settings(base_url="http://api.test"), transport=httpx.MockTransport(handler)
-            ) as client:
+            async with mux_client(handler) as client:
+                client.health_timeout = 0.05
                 with self.assertRaises(ServiceUnavailable) as caught:
                     await client.check_health()
                 self.assertNotIn("internal trace", str(caught.exception))
@@ -657,9 +371,7 @@ class HealthTests(unittest.IsolatedAsyncioTestCase):
                 return httpx.Response(200, json={"ok": healthy})
             return response({"friends": [PLAYER]})
 
-        async with StrinovaClient(
-            Settings(base_url="http://api.test"), transport=httpx.MockTransport(handler)
-        ) as client:
+        async with mux_client(handler) as client:
             with self.assertRaises(ServiceUnavailable):
                 await resolve_player(client, Query("测试玩家"))
             healthy = True
@@ -680,9 +392,7 @@ class HealthTests(unittest.IsolatedAsyncioTestCase):
                 return response({"friends": [PLAYER]})
             return response({"friend": PLAYER})
 
-        async with StrinovaClient(
-            Settings(base_url="http://api.test"), transport=httpx.MockTransport(handler)
-        ) as client:
+        async with mux_client(handler) as client:
             with self.assertRaises(ServiceUnavailable):
                 await fetch_report(client, Query("测试玩家"))
         self.assertEqual(
@@ -697,9 +407,7 @@ class HealthTests(unittest.IsolatedAsyncioTestCase):
             requests.append(request)
             return httpx.Response(503)
 
-        async with StrinovaClient(
-            Settings(base_url="http://api.test"), transport=httpx.MockTransport(handler)
-        ) as client:
+        async with mux_client(handler) as client:
             with self.assertRaises(ServiceUnavailable):
                 await client.check_health()
             delays = [call.args[0] for call in self.sleep.await_args_list]
@@ -719,9 +427,7 @@ class HealthTests(unittest.IsolatedAsyncioTestCase):
                 return response({"friends": [PLAYER]})
 
             with self.subTest(recover_at=recover_at):
-                async with StrinovaClient(
-                    Settings(base_url="http://api.test"), transport=httpx.MockTransport(handler)
-                ) as client:
+                async with mux_client(handler) as client:
                     self.assertEqual(await resolve_player(client, Query("测试玩家")), PLAYER)
                 self.assertEqual(paths, ["/health"] * recover_at + ["/v1/friends/search"])
                 self.assertEqual(
@@ -739,10 +445,8 @@ class HealthTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 cancelled += 1
 
-        async with StrinovaClient(
-            Settings(base_url="http://api.test"), transport=httpx.MockTransport(stalled)
-        ) as client:
-            client.health_timeout = 0.01
+        async with mux_client(stalled) as client:
+            client.health_timeout = 0.05
             with self.assertRaises(ServiceUnavailable):
                 await client.check_health()
         self.assertEqual(cancelled, 5)
@@ -761,9 +465,7 @@ class HealthTests(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(503)
 
         self.sleep.side_effect = stalled_delay
-        async with StrinovaClient(
-            Settings(base_url="http://api.test"), transport=httpx.MockTransport(handler)
-        ) as client:
+        async with mux_client(handler) as client:
             task = asyncio.create_task(client.check_health())
             await asyncio.wait_for(started.wait(), timeout=1)
             task.cancel()
@@ -772,20 +474,9 @@ class HealthTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(paths, ["/health"])
         self.sleep.assert_awaited_once_with(5)
 
-    async def test_health_uses_short_timeout(self):
+    def test_health_uses_short_timeout(self):
         for configured, expected in ((35, 5), (2, 2)):
-            timeouts = []
-
-            def handler(request, timeouts=timeouts):
-                timeouts.append(request.extensions["timeout"]["read"])
-                return httpx.Response(200, json={"ok": True})
-
-            async with StrinovaClient(
-                Settings(base_url="http://api.test", timeout=configured),
-                transport=httpx.MockTransport(handler),
-            ) as client:
-                await client.check_health()
-            self.assertEqual(timeouts, [expected])
+            self.assertEqual(StrinovaClient(Settings(timeout=configured)).health_timeout, expected)
 
 
 class ServiceTests(unittest.IsolatedAsyncioTestCase):

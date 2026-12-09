@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
@@ -21,7 +22,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_query_arguments(parser)
     parser.add_argument("-o", "--output", type=Path, help="PNG 保存路径")
     parser.add_argument("--html-output", type=Path, help="同时保存可在浏览器中查看的 HTML")
-    parser.add_argument("--api-url", help="覆盖 STRINOVA_API_URL")
+    parser.add_argument("--local-mux-port", type=int, help="覆盖 STRINOVA_LOCAL_MUX_PORT")
     parser.add_argument("--timeout", type=float, help="覆盖 API 超时，单位秒")
     parser.add_argument("--browser-channel", choices=("chrome", "msedge"))
     parser.add_argument("--browser-executable", help="浏览器可执行文件路径")
@@ -39,14 +40,14 @@ async def run(args: argparse.Namespace) -> Path:
     if requested_output is not None and requested_output == html_output:
         raise QueryError("HTML 和 PNG 输出路径不能相同。")
     configured = Settings.from_env()
-    settings = Settings(
-        base_url=args.api_url or configured.base_url,
+    settings = replace(
+        configured,
+        local_mux_port=(
+            args.local_mux_port if args.local_mux_port is not None else configured.local_mux_port
+        ),
         timeout=args.timeout if args.timeout is not None else configured.timeout,
         browser_channel=args.browser_channel or configured.browser_channel,
         browser_executable=args.browser_executable or configured.browser_executable,
-        avatar_url_template=configured.avatar_url_template,
-        api_key=configured.api_key,
-        open_api_key=configured.open_api_key,
     )
     target = query.target or ("赛季目录" if query.view == "seasons" else query.room_id)
     print(f"正在查询「{target}」的卡丘战绩……", flush=True)

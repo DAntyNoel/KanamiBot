@@ -2,8 +2,8 @@
 
 通过真实 API 查询并生成 HTML/CSS 战绩图片，信息层次参考 [弦外](https://klbq.122999.xyz/)，导航及栏目标题参考游戏官方个人信息界面。采用 840px 紧凑画布、短导航栏、深色栏目标题和红色强调，主要正文为 13–15px，使用地图背景及完整缩放的角色立绘。渲染不依赖参考网站，也不会通过参考站转发查询。Bot 命令默认启用，由健康检查控制是否接受查询。
 
-已适配上游 `0.4.6 / 20261021-season-fix`（2026-10-21）：支持完整赛季目录、
-当前与历史主赛季统计、历史角色表现、玩家名片与录像下载地址。赛季号从实时目录获取，
+使用上游 v1.0.0 的 LocalMux 协议直连游戏 DLL。群插件和 CLI 均连接本机回环地址，
+由游戏 DLL 提供赛季目录、当前与历史主赛季统计、历史角色表现、玩家名片与录像下载地址。赛季号从实时目录获取，
 不硬编码当前赛季，也不将历史查询失败回退成当前数据。
 
 ## 独立运行
@@ -51,18 +51,17 @@ uv run python scripts/query_strinova.py "咕谷酱" --view match --room-id 75102
 
 | 配置 | 默认值 | 用途 |
 | --- | --- | --- |
-| `STRINOVA_API_URL` | `http://127.0.0.1:19080` | 内置来源优先级为网页 `https://kqhub.win/v1/open` → 内网 `http://10.38.20.220:19080` → 本地 `http://127.0.0.1:19080`。配置任一内置地址均按此顺序尝试。其他自定义地址只使用指定的桥接服务根地址。 |
-| `STRINOVA_OPEN_API_KEY` | 空 | 网页来源专用 Bearer 密钥。可在 [KQHub 设置](https://kqhub.win/settings/api-keys) 生成，启用 `players:read`、`career:read`、`matches:read`。留空时直接从内网开始。 |
-| `STRINOVA_API_KEY` | 空 | 桥接服务的 `X-API-Key`，同时用于 `/health` |
+| `STRINOVA_LOCAL_MUX_PORT` | `19081` | 游戏 DLL 在 `127.0.0.1` 上监听的 LocalMux TCP 端口 |
+| `STRINOVA_LOCAL_MUX_API_KEY` | 空 | DLL 配置了查询密钥时填写同一密钥，用于 LocalMux 握手 |
 | `STRINOVA_API_TIMEOUT` | `90` | 单次请求超时秒数，1–120；覆盖上游排队和执行预算 |
 | `STRINOVA_BROWSER_CHANNEL` | 空 | `chrome` 或 `msedge`；空值使用 Playwright Chromium |
 | `STRINOVA_BROWSER_EXECUTABLE` | 空 | 明确指定浏览器可执行文件，优先于 channel |
 | `STRINOVA_AVATAR_URL_TEMPLATE` | 空，使用公开资源镜像 | 本地头像不存在时的下载地址，使用 `{icon}` 替换头像编号 |
 | `KANAMIBOT_STRINOVA_ENABLED` | `true` | 是否注册 Bot 命令，不影响本地脚本 |
 
-CLI 也支持 `--api-url`、`--timeout`、`--browser-channel`、`--browser-executable`。
-API 请求绕过环境 HTTP 代理，确保访问提供的内网地址；查询和图片生成合计超时为 2 分钟。
-鉴权 key 从环境读取，不放在命令行或 URL 中，不进入图片。已有 `.env` 显式设置的超时继续生效。
+CLI 也支持 `--local-mux-port`、`--timeout`、`--browser-channel`、`--browser-executable`。
+查询和图片生成合计超时为 2 分钟。已有 `.env` 显式设置的超时继续生效。
+查询密钥从环境读取。升级时可以从 `.env` 移除旧的 `STRINOVA_API_URL`、`STRINOVA_API_KEY` 和 `STRINOVA_OPEN_API_KEY`。
 `--view seasons` 和 `--view replay --room-id ...` 无需输入昵称；录像模式同时输出可复制的下载地址。
 
 ## Bot 命令
@@ -242,9 +241,8 @@ HTML 内嵌图片与字体，截图阶段无需访问网络。
 
 ## 服务健康检查
 
-群聊战绩命令入口和报告完成前会检查已配置的网页来源 `/v1/open/me`，失败时检查桥接服务的 `/health`。网页业务接口直接请求，单次网页查询（含异步续取）最多等待 12 秒，受配置超时和查询总时限约束。
-
-每次桥接业务请求前先检查桥接服务。每轮健康检查最多 5 秒，内网和本地共享这一预算。首次立即检查，失败后依次等待 5、10、20、40 秒再试，最多 5 轮，合计约 100 秒。桥接 `/health` 需要返回 JSON 对象及 `ok=true`，`hooked`、`lua_ready`、`game_tick_seen` 中任一字段明确为 `false` 时视为不可用。
+群聊战绩命令入口、每次业务请求前和报告完成前都会检查 DLL 的连接和就绪状态。首次连接使用握手返回的状态，后续使用 LocalMux 的 Ping/Pong。
+每轮健康检查最多 5 秒。首次立即检查，失败后依次等待 5、10、20、40 秒再试，最多 5 轮，合计约 100 秒。状态需包含 `ok=true`，`hooked`、`lua_ready`、`game_tick_seen` 中任一字段为 `false` 时视为不可用。
 
 健康检查连续 5 次失败时暂停本次查询，不再请求玩家接口或生成图片，提示服务暂不可用。
 查询过程中复查也使用相同重试逻辑，连续 5 次失败才终止查询，不输出部分结果。
@@ -254,9 +252,7 @@ HTML 内嵌图片与字体，截图阶段无需访问网络。
 
 ## 接口与数据处理
 
-网页来源支持玩家搜索和资料、状态、赛季目录、当前和历史赛季生涯、实时对局列表和单局详情。网页遇到限额、鉴权、上游故障或无法转换的回包时回退。网页明确返回玩家隐私保护时，直接沿用隐私提示。录像、结构化名片、游戏资源和现有排行榜命令由桥接服务提供。网页接口见 [KQHub 开放战绩 API](https://docs.kqhub.win/api/)。
-
-客户端覆盖以下桥接 GET 路由：
+客户端通过 LocalMux 查询以下 DLL 路由：
 
 - `/v1/friends/search?nick=...`、`/v1/friends/search?player_id=...`
 - `/v1/players/{player_id}`、`/status`、`/career`、`/card`
@@ -268,9 +264,9 @@ HTML 内嵌图片与字体，截图阶段无需访问网络。
 - `/v1/replays/{room_id}`
 - `/v1/me`、`/v1/me/personalization`、`/v1/career/icons`（供本地客户端调用，不作为群聊命令暴露上游登录账号资源）
 
-检查 HTTP、外层 `ok` 与内层业务 `code`。普通游戏回包要求 `code=0`；
+检查响应状态、外层 `ok` 与内层业务 `code`。普通游戏回包要求 `code=0`；
 赛季目录、当前账号及其资源缓存允许按文档省略 `code`，出现非零 code 仍报错。
-401 明确提示检查 `STRINOVA_API_KEY`，不将鉴权失败重试成服务离线。
+鉴权失败会立即提示检查 `STRINOVA_LOCAL_MUX_API_KEY`。
 8603 保留「开启了隐私保护」；8609、8610、8611 分别提示战区限制、查看频繁和当日限额，
 8704 提示录像版本不匹配。未知业务码保留原值，不猜测原因，不额外密集重试。
 搜索失败直接报错；后续某项不可用时保留其他结果，在图片中说明缺失。
@@ -284,7 +280,7 @@ HTML 内嵌图片与字体，截图阶段无需访问网络。
 名片、资料、状态和战绩的身份字段也会核对，录像必须匹配房间且提供有效 HTTP(S) 下载地址。
 新版战绩列表提供 `bridge_enrichment` 时尊重上游补全预算和缓存，不在本地重复补查；
 `deferred/privacy/unavailable` 统计显示 `—`，已验证 `detail/detail_cache` 中真实的 0 保留。
-兼容旧桥接时，对局列表当前页出现 `role_id=0`，按顺序补查对应单局详情，只采用同房间、同玩家的
+列表缺少 `bridge_enrichment` 且当前页出现 `role_id=0` 时，按顺序补查对应单局详情，只采用同房间、同玩家的
 `final_role_id`；详情中的完整击杀、死亡、助攻和伤害也一并补齐。每场补查最多 5 秒，
 当前页共享 10 秒补查预算，并受整次查询总时限约束。补查失败时保留已有战绩，
 缺失角色显示「角色未提供」，有效但未知的角色编号仍保留原编号。

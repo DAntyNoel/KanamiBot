@@ -6,8 +6,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
+from strinova_mux import mux_client
 
-from kanamibot.strinova.client import APIError, Settings, StrinovaClient
+from kanamibot.strinova.client import APIError, Settings
 from kanamibot.strinova.query import QueryError, parse_query
 from kanamibot.strinova.render import match_row, render_html, report_context
 from kanamibot.strinova.service import Report, fetch_report, fetch_standings_page
@@ -131,7 +132,7 @@ class NewQueryTests(unittest.TestCase):
 
 
 class NewClientTests(unittest.IsolatedAsyncioTestCase):
-    async def test_optional_code_routes_and_key_on_health_and_data(self):
+    async def test_authentication_and_optional_code_routes(self):
         requests = []
 
         def handler(request):
@@ -143,21 +144,21 @@ class NewClientTests(unittest.IsolatedAsyncioTestCase):
 
         settings = Settings(api_key="test-key")
         self.assertNotIn("test-key", repr(settings))
-        async with StrinovaClient(settings, transport=httpx.MockTransport(handler)) as client:
+        async with mux_client(handler, settings, required_key="test-key") as client:
             await client.me()
             await client.personalization()
             await client.icons()
             await client.seasons()
             with self.assertRaises(APIError):
                 await client.card(PLAYER["player_id"])
-        self.assertTrue(all(request.headers.get("X-API-Key") == "test-key" for request in requests))
         self.assertTrue(all(not request.url.query for request in requests))
 
     async def test_authentication_failure_does_not_retry_or_leak_key(self):
         with patch("kanamibot.strinova.client.asyncio.sleep", new_callable=AsyncMock) as sleep:
-            async with StrinovaClient(
+            async with mux_client(
+                lambda _: self.fail("a rejected key must stop before requests"),
                 Settings(api_key="test-secret"),
-                transport=httpx.MockTransport(lambda _: httpx.Response(401)),
+                required_key="dll-secret",
             ) as client:
                 with self.assertRaisesRegex(APIError, "鉴权失败") as caught:
                     await client.seasons()
@@ -185,7 +186,7 @@ class NewClientTests(unittest.IsolatedAsyncioTestCase):
                     else {"ok": True},
                 )
 
-            async with StrinovaClient(Settings(), transport=httpx.MockTransport(handler)) as client:
+            async with mux_client(handler) as client:
                 with self.subTest(code=code), self.assertRaisesRegex(APIError, message):
                     await client.card(PLAYER["player_id"])
 
@@ -208,7 +209,7 @@ class NewClientTests(unittest.IsolatedAsyncioTestCase):
                     else {"ok": True, "data": {"code": 0, "room_id": room, "download_url": url}},
                 )
 
-            async with StrinovaClient(Settings(), transport=httpx.MockTransport(handler)) as client:
+            async with mux_client(handler) as client:
                 if success:
                     self.assertEqual((await client.replay(ROOM))["download_url"], url)
                 else:

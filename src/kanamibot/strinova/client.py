@@ -1,23 +1,22 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import os
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urlsplit
-
-import httpx
+from urllib.parse import urlencode, urlsplit
 
 from kanamibot.core.timing import timed
 
-from .open_api import OPEN_API_URL, OpenAPI, OpenAPIPrivate, OpenAPIUnavailable
+from .local_mux import DEFAULT_PORT, LocalMux, LocalMuxAuthError
 from .query import QueryError, numeric_id
 
-DEFAULT_API_URL = "http://127.0.0.1:19080"
-LAN_API_URL = "http://10.38.20.220:19080"
 HEALTH_CHECK_ATTEMPTS = 5
 HEALTH_RETRY_DELAY_SECONDS = 5
+AUTH_FAILURE = "战绩 API 鉴权失败，请检查 STRINOVA_LOCAL_MUX_API_KEY。"
 DEFAULT_AVATAR_URL_TEMPLATE = (
     "https://cdn.jsdelivr.net/gh/Celest151/StrinovaData@main/"
     "PaperMan/UI/Atlas/DynamicResource/IdCard/Appearance/T_Dynamic_IdCard_{icon}_icon.png"
@@ -41,35 +40,28 @@ class IdentityMismatch(APIError):
 
 @dataclass(frozen=True)
 class Settings:
-    base_url: str = DEFAULT_API_URL
+    local_mux_port: int = DEFAULT_PORT
     timeout: float = 90.0
     browser_channel: str | None = None
     browser_executable: str | None = None
     avatar_url_template: str = DEFAULT_AVATAR_URL_TEMPLATE
     api_key: str = field(default="", repr=False)
-    open_api_key: str = field(default="", repr=False)
 
     def __post_init__(self) -> None:
-        parsed = urlsplit(self.base_url)
-        if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            raise QueryError("STRINOVA_API_URL 必须是 http(s) 地址。")
-        if parsed.username or parsed.password or parsed.query or parsed.fragment:
-            raise QueryError("API 地址不能包含凭据、查询参数或片段。")
+        if type(self.local_mux_port) is not int or not 1 <= self.local_mux_port <= 65535:
+            raise QueryError("STRINOVA_LOCAL_MUX_PORT 必须是 1–65535 的整数。")
         if not math.isfinite(self.timeout) or not 1 <= self.timeout <= 120:
             raise QueryError("API 超时必须为 1–120 秒。")
         if any(ord(char) < 32 or ord(char) > 126 for char in self.api_key):
-            raise QueryError("STRINOVA_API_KEY 必须为不含控制字符的 ASCII 文本。")
-        if any(not 33 <= ord(char) <= 126 for char in self.open_api_key):
-            raise QueryError("STRINOVA_OPEN_API_KEY 必须为不含空白和控制字符的 ASCII 文本。")
+            raise QueryError("STRINOVA_LOCAL_MUX_API_KEY 必须为不含控制字符的 ASCII 文本。")
 
     @classmethod
     def from_env(cls) -> Settings:
         try:
             return cls(
-                base_url=os.getenv("STRINOVA_API_URL", DEFAULT_API_URL).rstrip("/"),
+                local_mux_port=int(os.getenv("STRINOVA_LOCAL_MUX_PORT", str(DEFAULT_PORT))),
                 timeout=float(os.getenv("STRINOVA_API_TIMEOUT", "90")),
-                api_key=os.getenv("STRINOVA_API_KEY", ""),
-                open_api_key=os.getenv("STRINOVA_OPEN_API_KEY", "").strip(),
+                api_key=os.getenv("STRINOVA_LOCAL_MUX_API_KEY", ""),
                 browser_channel=os.getenv("STRINOVA_BROWSER_CHANNEL") or None,
                 browser_executable=os.getenv("STRINOVA_BROWSER_EXECUTABLE") or None,
                 avatar_url_template=os.getenv("STRINOVA_AVATAR_URL_TEMPLATE")
@@ -80,116 +72,67 @@ class Settings:
 
 
 class StrinovaClient:
-    def __init__(self, settings: Settings, *, transport: httpx.AsyncBaseTransport | None = None):
-        base_url = settings.base_url.rstrip("/")
-        use_default_sources = base_url in (DEFAULT_API_URL, LAN_API_URL, OPEN_API_URL)
-        self.api_urls = (LAN_API_URL, DEFAULT_API_URL) if use_default_sources else (base_url,)
-        self.open_api = (
-            OpenAPI(settings.open_api_key, settings.timeout, transport=transport)
-            if use_default_sources and settings.open_api_key
-            else None
-        )
-        # Local/LAN API requests must not inherit HTTP_PROXY/HTTPS_PROXY.
-        self.http = httpx.AsyncClient(
-            base_url=self.api_urls[0] + "/",
-            timeout=settings.timeout,
-            trust_env=False,
-            transport=transport,
-            headers={"X-API-Key": settings.api_key} if settings.api_key else None,
-        )
+    def __init__(self, settings: Settings) -> None:
+        self._mux = LocalMux(settings.local_mux_port, settings.api_key)
+        self.timeout = settings.timeout
         self.health_timeout = min(settings.timeout, 5.0)
 
     async def __aenter__(self) -> StrinovaClient:
         return self
 
     async def __aexit__(self, *_: object) -> None:
-        await self.http.aclose()
-        if self.open_api is not None:
-            await self.open_api.http.aclose()
+        await self._mux.aclose()
 
     @timed()
     async def check_health(self) -> None:
-        if self.open_api is not None:
+        for attempt in range(HEALTH_CHECK_ATTEMPTS):
             try:
-                await self.open_api.check_health()
-            except OpenAPIUnavailable:
+                health = json.loads(await self._mux.health(self.health_timeout))
+            except LocalMuxAuthError as exc:
+                raise APIError(AUTH_FAILURE) from exc
+            except (OSError, EOFError, ValueError):
                 pass
             else:
-                return
-        await self._select_bridge()
-
-    async def _select_bridge(self) -> str:
-        # Four exponential waits (75s) plus five checks (at most 25s) stay under two minutes.
-        for attempt in range(HEALTH_CHECK_ATTEMPTS):
-            for base_url in self.api_urls:
-                try:
-                    await self._check_health_once(base_url)
-                except ServiceUnavailable:
-                    continue
-                return base_url
+                if isinstance(health, dict) and health.get("ok") is True and all(
+                    health.get(flag) is not False
+                    for flag in ("hooked", "lua_ready", "game_tick_seen")
+                ):
+                    return
             if attempt < HEALTH_CHECK_ATTEMPTS - 1:
                 await asyncio.sleep(HEALTH_RETRY_DELAY_SECONDS * 2**attempt)
         raise ServiceUnavailable()
 
     @timed()
-    async def _check_health_once(self, base_url: str) -> None:
-        timeout = self.health_timeout / len(self.api_urls)
-        try:
-            # Bound the entire check, not each separate HTTP timeout phase.
-            async with asyncio.timeout(timeout):
-                response = await self.http.get(base_url + "/health", timeout=timeout)
-                if response.status_code == 401:
-                    raise APIError("战绩 API 鉴权失败，请检查 STRINOVA_API_KEY。")
-                response.raise_for_status()
-                health = response.json()
-        except APIError:
-            raise
-        except (TimeoutError, httpx.HTTPError, ValueError) as exc:
-            raise ServiceUnavailable() from exc
-        if not isinstance(health, dict) or health.get("ok") is not True:
-            raise ServiceUnavailable()
-        # These fields describe the bridge needed by player queries, when exposed by /health.
-        if any(health.get(flag) is False for flag in ("hooked", "lua_ready", "game_tick_seen")):
-            raise ServiceUnavailable()
-
-    @timed()
     async def get(
         self, path: str, *, allow_missing_code: bool = False, **params: int | str
     ) -> dict[str, Any]:
-        path = path.lstrip("/")
-        if self.open_api is not None:
-            try:
-                data = await self.open_api.query(path, params)
-            except OpenAPIPrivate as exc:
-                raise APIError("开启了隐私保护", code=8603) from exc
-            except OpenAPIUnavailable:
-                pass
-            else:
-                if data is not None:
-                    return data
+        await self.check_health()
+        target = "/" + path.lstrip("/")
+        if params:
+            target += "?" + urlencode(params)
         try:
-            response = await self._get_bridge(path, params)
-            if response.status_code == 503:
-                try:
-                    payload = response.json()
-                except ValueError:
-                    payload = {}
-                detail = payload.get("data") if isinstance(payload, dict) else None
-                if isinstance(detail, dict) and detail.get("error_code") == "lobby_not_ready":
-                    raise APIError("游戏大厅尚未登录或正在重连，请进入大厅后重试。")
-            response.raise_for_status()
-        except httpx.TimeoutException as exc:
+            status, body = await self._mux.query(target, self.timeout)
+        except LocalMuxAuthError as exc:
+            raise APIError(AUTH_FAILURE) from exc
+        except TimeoutError as exc:
             raise APIError("API 请求超时，请稍后重试。") from exc
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code == 401:
-                raise APIError("战绩 API 鉴权失败，请检查 STRINOVA_API_KEY。") from exc
-            if exc.response.status_code == 504:
-                raise APIError("查询超时，后端服务无响应") from exc
-            raise APIError(f"API 返回 HTTP {exc.response.status_code}。") from exc
-        except httpx.RequestError as exc:
-            raise APIError("无法连接战绩 API，请检查网络和 STRINOVA_API_URL。") from exc
+        except (OSError, EOFError) as exc:
+            raise ServiceUnavailable() from exc
+        if status == 401:
+            raise APIError(AUTH_FAILURE)
+        if status == 504:
+            raise APIError("查询超时，后端服务无响应")
+        if status == 503:
+            detail = None
+            with suppress(ValueError):
+                payload = json.loads(body)
+                detail = payload.get("data") if isinstance(payload, dict) else None
+            if isinstance(detail, dict) and detail.get("error_code") == "lobby_not_ready":
+                raise APIError("游戏大厅尚未登录或正在重连，请进入大厅后重试。")
+        if not 200 <= status < 300:
+            raise APIError(f"API 返回 HTTP {status}。")
         try:
-            envelope = response.json()
+            envelope = json.loads(body)
         except ValueError as exc:
             raise APIError("API 返回了非 JSON 数据。") from exc
         if not isinstance(envelope, dict):
@@ -219,31 +162,6 @@ class StrinovaClient:
         if not (allow_missing_code and "code" not in data) and (type(code) is not int or code != 0):
             raise APIError(f"数据暂不可用或未公开（业务代码 {code}）。", code=code)
         return data
-
-    async def _get_bridge(self, path: str, params: dict[str, int | str]) -> httpx.Response:
-        base_url = await self._select_bridge()
-        try:
-            response = await self.http.get(f"{base_url}/{path}", params=params)
-        except httpx.RequestError:
-            local = await self._ready_local_fallback(base_url)
-            if local is None:
-                raise
-        else:
-            if response.status_code not in (408, 429, 500, 502, 503, 504):
-                return response
-            local = await self._ready_local_fallback(base_url)
-            if local is None:
-                return response
-        return await self.http.get(f"{local}/{path}", params=params)
-
-    async def _ready_local_fallback(self, base_url: str) -> str | None:
-        if self.api_urls == (LAN_API_URL, DEFAULT_API_URL) and base_url == LAN_API_URL:
-            try:
-                await self._check_health_once(DEFAULT_API_URL)
-            except APIError:
-                return None
-            return DEFAULT_API_URL
-        return None
 
     @timed()
     async def me(self) -> dict:

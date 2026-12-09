@@ -4,8 +4,9 @@ import unittest
 from unittest.mock import patch
 
 import httpx
+from strinova_mux import mux_client
 
-from kanamibot.strinova.client import APIError, Settings, StrinovaClient
+from kanamibot.strinova.client import APIError
 from kanamibot.strinova.leaderboards import fetch_leaderboard
 
 
@@ -29,7 +30,7 @@ class LeaderboardTests(unittest.IsolatedAsyncioTestCase):
             else:
                 data = handler(request)
             return httpx.Response(200, json={"ok": True, "data": {"code": 0, **data}})
-        return StrinovaClient(Settings(), transport=httpx.MockTransport(route))
+        return mux_client(route)
 
     async def test_singularity_boundary_uses_display_score_and_partial_last_page(self):
         def handler(request):
@@ -117,6 +118,6 @@ class LeaderboardTests(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(503, json={
                 "ok": False, "data": {"error_code": "lobby_not_ready"}
             })
-        async with StrinovaClient(Settings(), transport=httpx.MockTransport(handler)) as client:
+        async with mux_client(handler) as client:
             with self.assertRaisesRegex(APIError, "进入大厅"):
                 await fetch_leaderboard(client, "卡丘奇点", "")
