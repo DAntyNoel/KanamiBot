@@ -10,6 +10,7 @@ from nonebot.adapters.onebot.v11 import Bot, MessageEvent
 from PIL import Image, ImageOps
 
 from kanamibot.core.utils.image import unwrap_images
+from kanamibot.core.utils.onebot_image import get_onebot_image
 
 from .network import MAX_IMAGE_BYTES, fetch
 from .results import Result, reply_entries
@@ -62,7 +63,7 @@ async def read_image(bot: Bot, event: MessageEvent, argument: str) -> tuple[byte
         segment = segments[0]
         source = str(segment.data.get("url") or segment.data.get("file") or "")
         if not source.startswith(("http://", "https://", "base64://")):
-            info = await bot.get_image(file=str(segment.data.get("file", "")))
+            info = await get_onebot_image(bot, str(segment.data.get("file") or ""))
             source = str(info.get("url", ""))
     if source.startswith("base64://"):
         if len(source) > MAX_IMAGE_BYTES * 4 // 3 + 20:

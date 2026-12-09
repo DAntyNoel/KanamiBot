@@ -15,10 +15,12 @@ import httpx
 import nonebot
 import numpy as np
 from nonebot.adapters.onebot.v11 import GroupMessageEvent, Message, MessageSegment
+from nonebot.adapters.onebot.v11.exception import ActionFailed, NetworkError
 from PIL import Image
 
 nonebot.init(image_classifier_enabled=False)
 
+from kanamibot.core.utils import onebot_image  # noqa: E402
 from kanamibot.plugins.image_classifier.classifier import (  # noqa: E402
     ImageClassifier,
     summarize,
@@ -380,6 +382,71 @@ class ResultStoreTest(unittest.TestCase):
 
 
 class ImageInputsTest(unittest.IsolatedAsyncioTestCase):
+    async def test_repeated_lookup_errors_pause_napcat_but_keep_http_fallback(self):
+        bot = Mock(self_id="100")
+        bot.get_image = AsyncMock(side_effect=[
+            TimeoutError(),
+            ActionFailed(retcode=1200),
+            NetworkError("OneBot disconnected"),
+            TimeoutError(),
+            {"url": "https://example.test/refreshed"},
+            TimeoutError(),
+            {"url": "https://example.test/refreshed"},
+        ])
+        now = 0.0
+        requests = []
+
+        def respond(request):
+            requests.append(request.url.path)
+            return httpx.Response(200, content=png_bytes())
+
+        async def collect(file, url=None):
+            data = {"file": file}
+            if url:
+                data["url"] = url
+            message = Message(MessageSegment("image", data))
+            return [item async for item in message_images(bot, message, client, 100_000)]
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            with patch.object(onebot_image, "monotonic", side_effect=lambda: now):
+                for index in range(4):
+                    items = await collect(f"qq-image-{index}", "https://example.test/original")
+                    self.assertEqual(len(items), 1)
+                self.assertEqual(await collect("qq-image-without-url"), [])
+                self.assertEqual(bot.get_image.await_count, 3)
+
+                now = onebot_image.GET_IMAGE_COOLDOWN
+                self.assertEqual(await collect("failed-probe"), [])
+                now += onebot_image.GET_IMAGE_COOLDOWN - 1
+                self.assertEqual(await collect("still-paused"), [])
+                self.assertEqual(bot.get_image.await_count, 4)
+
+                now += 1
+                self.assertEqual(len(await collect("successful-probe")), 1)
+                self.assertEqual(bot.get_image.await_count, 5)
+                self.assertEqual(await collect("first-failure-after-recovery"), [])
+                self.assertEqual(len(await collect("next-image")), 1)
+                self.assertEqual(bot.get_image.await_count, 7)
+
+        self.assertEqual(requests, ["/original"] * 4 + ["/refreshed"] * 2)
+
+    async def test_stalled_lookups_timeout_and_queued_requests_stop_at_failure_limit(self):
+        async def stall(**_):
+            await asyncio.Future()
+
+        bot = Mock(self_id="100", get_image=AsyncMock(side_effect=stall))
+        with patch.object(onebot_image, "GET_IMAGE_TIMEOUT", 0):
+            results = await asyncio.gather(
+                *(onebot_image.get_onebot_image(bot, str(i)) for i in range(8)),
+                return_exceptions=True,
+            )
+
+        self.assertEqual(bot.get_image.await_count, 3)
+        self.assertTrue(
+            all(isinstance(exc, onebot_image.ImageDownloadUnavailable) for exc in results)
+        )
+        self.assertEqual(sum(isinstance(exc.__cause__, TimeoutError) for exc in results), 3)
+
     async def test_napcat_url_precedes_expired_segment_url(self):
         bot = Mock(self_id="100")
         bot.get_image = AsyncMock(return_value={"url": "https://example.test/fresh"})

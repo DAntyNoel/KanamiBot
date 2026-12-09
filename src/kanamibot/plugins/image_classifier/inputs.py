@@ -12,6 +12,8 @@ import httpx
 from nonebot.adapters.onebot.v11 import Bot, Message, MessageSegment
 from nonebot.log import logger
 
+from kanamibot.core.utils.onebot_image import get_onebot_image
+
 from .exclusions import bot_authored, bot_ids, is_command_message
 
 
@@ -137,7 +139,7 @@ async def message_images(
                 info = {}
                 if data.get("file") and not str(data["file"]).startswith(("http://", "https://")):
                     try:
-                        info = await bot.get_image(file=str(data["file"]))
+                        info = await get_onebot_image(bot, str(data["file"]))
                     except Exception:
                         pass  # A valid segment URL can still work.
                 local = await asyncio.to_thread(
