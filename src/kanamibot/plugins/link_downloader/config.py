@@ -41,5 +41,7 @@ class Settings(BaseModel):
         ):
             cleaned = candidate.strip()
             if cleaned:
+                if "://" not in cleaned:
+                    return f"http://{cleaned}"
                 return cleaned
         return None

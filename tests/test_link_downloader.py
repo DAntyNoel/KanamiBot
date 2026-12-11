@@ -41,6 +41,7 @@ from kanamibot.plugins.link_downloader.parsers.bilibili import (  # noqa: E402
 from kanamibot.plugins.link_downloader.parsers.twitter import (  # noqa: E402
     extract_tweet_id,
     parse_fxtwitter_payload,
+    parse_syndication_payload,
     parse_vxtwitter_payload,
 )
 from kanamibot.plugins.link_downloader.parsers.weibo import (  # noqa: E402
@@ -222,6 +223,43 @@ def test_twitter_parsers():
     assert resolved_vx is not None
     assert len(resolved_vx.items) == 2
     assert resolved_vx.items[1].media_type is MediaType.VIDEO
+
+    assert parse_syndication_payload(
+        "https://x.com/a/status/3", {"__typename": "TweetTombstone"}
+    ) is None
+
+    synd_payload = {
+        "__typename": "Tweet",
+        "id_str": "3",
+        "text": "synd",
+        "user": {"name": "Carol"},
+        "mediaDetails": [
+            {"type": "photo", "media_url_https": "https://pbs.twimg.com/media/3.jpg"},
+            {
+                "type": "video",
+                "video_info": {
+                    "variants": [
+                        {"content_type": "application/x-mpegURL", "url": "https://v/p.m3u8"},
+                        {"content_type": "video/mp4", "bitrate": 500, "url": "https://v/low.mp4"},
+                        {"content_type": "video/mp4", "bitrate": 2000, "url": "https://v/hi.mp4"},
+                    ]
+                },
+            },
+        ],
+    }
+    resolved_synd = parse_syndication_payload("https://x.com/c/status/3", synd_payload)
+    assert resolved_synd is not None
+    assert [i.media_type for i in resolved_synd.items] == [MediaType.IMAGE, MediaType.VIDEO]
+    assert resolved_synd.items[1].url == "https://v/hi.mp4"
+
+
+def test_resolved_proxy_adds_default_scheme():
+    assert Settings(link_downloader_proxy="127.0.0.1:7897").resolved_proxy() == (
+        "http://127.0.0.1:7897"
+    )
+    assert Settings(link_downloader_proxy="socks5://127.0.0.1:7897").resolved_proxy() == (
+        "socks5://127.0.0.1:7897"
+    )
 
 
 def test_xiaohongshu_html_parsers():

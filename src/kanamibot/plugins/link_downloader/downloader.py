@@ -216,6 +216,13 @@ async def download_with_ytdlp(
         cmd.extend(["--ffmpeg-location", ffmpeg])
     if use_proxy and (proxy := settings.resolved_proxy()):
         cmd.extend(["--proxy", proxy])
+    twitter_cookie = settings.link_downloader_twitter_cookie.strip()
+    if twitter_cookie and ("x.com" in url or "twitter.com" in url):
+        cookie_path = Path(twitter_cookie)
+        if cookie_path.is_file():
+            cmd.extend(["--cookies", str(cookie_path)])
+        else:
+            cmd.extend(["--add-header", f"Cookie: {twitter_cookie}"])
     cmd.append(url)
 
     proc = await asyncio.create_subprocess_exec(
@@ -237,6 +244,11 @@ async def download_with_ytdlp(
         err_lines = stderr.decode("utf-8", errors="replace").strip().splitlines()
         reason = err_lines[-1] if err_lines else f"exit code {proc.returncode}"
         logger.warning("[link_downloader] yt-dlp failed for {}: {}", url, reason)
+        if "No video could be found in this tweet" in reason:
+            raise LinkDownloadError(
+                "推特媒体解析失败：前置 API 未能获取媒体，且 yt-dlp 未检测到视频"
+                "（该推文可能仅含图片，或因敏感内容/登录限制被 X 隐藏，请稍后重试）。"
+            )
         raise LinkDownloadError(f"视频下载失败：{reason}")
 
     files: list[DownloadedFile] = []
