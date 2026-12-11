@@ -53,7 +53,6 @@ async def download_stream(
     *,
     settings: Settings,
     media_type: MediaType,
-    max_bytes: int,
     headers: dict[str, str] | None = None,
     use_proxy: bool = False,
     preferred_ext: str | None = None,
@@ -61,14 +60,6 @@ async def download_stream(
     async with create_http_client(settings, use_proxy=use_proxy, headers=headers) as client:
         async with client.stream("GET", url) as response:
             response.raise_for_status()
-            content_length = response.headers.get("Content-Length")
-            if content_length and content_length.isdigit() and int(content_length) > max_bytes:
-                size_mb = int(content_length) / (1024 * 1024)
-                limit_mb = max_bytes / (1024 * 1024)
-                raise LinkDownloadError(
-                    f"文件体积约 {size_mb:.1f} MB，超过上限 {limit_mb:.0f} MB，已跳过。"
-                )
-
             ext = _guess_extension(
                 str(response.url),
                 response.headers.get("Content-Type"),
@@ -85,11 +76,6 @@ async def download_stream(
                         if not chunk:
                             continue
                         total += len(chunk)
-                        if total > max_bytes:
-                            limit_mb = max_bytes / (1024 * 1024)
-                            raise LinkDownloadError(
-                                f"文件体积超过上限 {limit_mb:.0f} MB，已中止下载。"
-                            )
                         file.write(chunk)
             except Exception:
                 dest.unlink(missing_ok=True)
@@ -145,27 +131,23 @@ async def download_media_item(
     settings: Settings,
 ) -> DownloadedFile:
     if item.media_type is MediaType.IMAGE:
-        max_bytes = settings.link_downloader_max_image_mb * 1024 * 1024
         path, size = await download_stream(
             item.url,
             work_dir / f"image_{index:02d}",
             settings=settings,
             media_type=MediaType.IMAGE,
-            max_bytes=max_bytes,
             headers=item.headers,
             use_proxy=item.use_proxy,
             preferred_ext=item.ext,
         )
         return DownloadedFile(media_type=MediaType.IMAGE, path=path, size_bytes=size)
 
-    max_video_bytes = settings.link_downloader_max_video_mb * 1024 * 1024
     if item.audio_url:
         video_path, _ = await download_stream(
             item.url,
             work_dir / f"video_{index:02d}_v",
             settings=settings,
             media_type=MediaType.VIDEO,
-            max_bytes=max_video_bytes,
             headers=item.headers,
             use_proxy=item.use_proxy,
             preferred_ext=".m4s",
@@ -175,7 +157,6 @@ async def download_media_item(
             work_dir / f"video_{index:02d}_a",
             settings=settings,
             media_type=MediaType.VIDEO,
-            max_bytes=max_video_bytes,
             headers=item.headers,
             use_proxy=item.use_proxy,
             preferred_ext=".m4a",
@@ -189,12 +170,6 @@ async def download_media_item(
         video_path.unlink(missing_ok=True)
         audio_path.unlink(missing_ok=True)
         merged_size = merged_path.stat().st_size
-        if merged_size > max_video_bytes:
-            merged_path.unlink(missing_ok=True)
-            raise LinkDownloadError(
-                f"合并后视频体积 {merged_size / (1024 * 1024):.1f} MB，超过上限 "
-                f"{settings.link_downloader_max_video_mb} MB。"
-            )
         return DownloadedFile(media_type=MediaType.VIDEO, path=merged_path, size_bytes=merged_size)
 
     path, size = await download_stream(
@@ -202,7 +177,6 @@ async def download_media_item(
         work_dir / f"video_{index:02d}",
         settings=settings,
         media_type=MediaType.VIDEO,
-        max_bytes=max_video_bytes,
         headers=item.headers,
         use_proxy=item.use_proxy,
         preferred_ext=item.ext or ".mp4",
@@ -230,8 +204,6 @@ async def download_with_ytdlp(
         ytdlp,
         "--no-playlist",
         "--no-warnings",
-        "--max-filesize",
-        f"{settings.link_downloader_max_video_mb}M",
         "-f",
         f"bestvideo[height<={max_h}][ext=mp4]+bestaudio[ext=m4a]/best[height<={max_h}][ext=mp4]/best[ext=mp4]/best",
         "--merge-output-format",
@@ -267,7 +239,6 @@ async def download_with_ytdlp(
         logger.warning("[link_downloader] yt-dlp failed for {}: {}", url, reason)
         raise LinkDownloadError(f"视频下载失败：{reason}")
 
-    max_video_bytes = settings.link_downloader_max_video_mb * 1024 * 1024
     files: list[DownloadedFile] = []
     for path in sorted(work_dir.glob("ytdlp_*")):
         if not path.is_file() or path.suffix.lower() not in VIDEO_EXTENSIONS:
@@ -275,10 +246,5 @@ async def download_with_ytdlp(
         size = path.stat().st_size
         if size == 0:
             continue
-        if size > max_video_bytes:
-            raise LinkDownloadError(
-                f"视频体积 {size / (1024 * 1024):.1f} MB，超过上限 "
-                f"{settings.link_downloader_max_video_mb} MB。"
-            )
         files.append(DownloadedFile(media_type=MediaType.VIDEO, path=path, size_bytes=size))
     return files

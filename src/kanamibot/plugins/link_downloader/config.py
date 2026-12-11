@@ -16,8 +16,6 @@ class Settings(BaseModel):
     link_downloader_timeout: float = Field(default=45.0, ge=5.0, le=300.0)
     link_downloader_max_urls_per_message: int = Field(default=3, ge=1, le=10)
     link_downloader_max_images: int = Field(default=18, ge=1, le=50)
-    link_downloader_max_image_mb: int = Field(default=20, ge=1, le=100)
-    link_downloader_max_video_mb: int = Field(default=100, ge=1, le=500)
     link_downloader_bilibili_max_height: int = Field(default=1080, ge=360, le=2160)
     link_downloader_xhs_cookie: str = ""
     link_downloader_weibo_cookie: str = ""
