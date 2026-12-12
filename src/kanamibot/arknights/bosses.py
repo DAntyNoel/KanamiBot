@@ -20,7 +20,7 @@ from bs4 import BeautifulSoup, Comment, Tag
 from .client import BackendError
 from .wiki import PlainText, Wiki
 
-ACTIVITY = "卫戍协议·规程/PRTS盟约记录"
+ACTIVITY = "卫戍协议·规程/PRTS盟约记录/敌方资料"
 # Keep existing numbers stable even if the source table is later rearranged.
 BOSS_ORDER = (
     "假想敌：胄",

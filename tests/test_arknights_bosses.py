@@ -5,13 +5,13 @@ import base64
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from urllib.parse import unquote
 
 import httpx
 import pytest
 from bs4 import BeautifulSoup
 
 from kanamibot.arknights.bosses import (
-    ACTIVITY,
     BOSS_ORDER,
     activity_excerpt,
     clean_excerpt,
@@ -25,6 +25,7 @@ from kanamibot.arknights.service import Queries
 from kanamibot.arknights.wiki import Wiki
 
 FIXTURES = Path(__file__).with_name("fixtures") / "arknights"
+PRTS_ENEMY_PAGE = "卫戍协议·规程/PRTS盟约记录/敌方资料"
 PIXEL = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII="
 )
@@ -152,16 +153,14 @@ def test_source_html_controls_and_untrusted_markup_removed():
 
 def fake_wiki():
     wiki = AsyncMock(spec=Wiki)
+    pages = {
+        PRTS_ENEMY_PAGE: "boss_roster",
+        "假想敌：胄": "boss_zhou",
+        "盐风主教昆图斯": "boss_xie",
+    }
 
     async def request(**params):
-        name = params["page"]
-        stem = (
-            "boss_roster"
-            if name == ACTIVITY
-            else "boss_zhou"
-            if name == BOSS_ORDER[0]
-            else "boss_xie"
-        )
+        stem = pages[params["page"]]
         return {"parse": {"text": {"*": fixture(stem)}, "revid": 123}}
 
     wiki.request.side_effect = request
@@ -174,15 +173,17 @@ def test_boss_service_avoids_mcp_and_caches_source_without_mutation(tmp_path):
         wiki = fake_wiki()
         mcp = AsyncMock()
         queries = Queries(mcp, Records(tmp_path / "aliases.json"), wiki)
+        roster_url = f"https://prts.wiki/w/{PRTS_ENEMY_PAGE}?oldid=123"
         catalog = await queries.execute(parse("#卫 boss"), "user")
         assert len(BeautifulSoup(catalog.card_html, "html.parser").select(".boss")) == 10
         assert BOSS_ORDER[-1] in catalog.fallback
+        assert roster_url in unquote(catalog.fallback)
         hidden = await queries.execute(parse("#卫 boss 1 隐秘"), "user")
         assert "旧日的剑与锤" in hidden.fallback and "6,840,000" in hidden.fallback
         normal = await queries.execute(parse("#粥 卫 boss 1"), "user")
         assert "旧日的剑与锤" in normal.fallback and "3,940,000" in normal.fallback
         assert normal == hidden
-        assert "oldid=123" in normal.fallback and "CC BY-SA 3.0" in normal.fallback
+        assert roster_url in unquote(normal.fallback) and "CC BY-SA 3.0" in normal.fallback
         assert wiki.request.await_count == 2
         mcp.session.assert_not_called()
         with pytest.raises(ValueError, match="1～10"):
