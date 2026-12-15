@@ -15,7 +15,7 @@ REQUEST = struct.Struct("<IBBH")
 
 
 @asynccontextmanager
-async def mux_client(handler, settings=None, *, required_key=None):
+async def mux_client(handler, settings=None, *, required_key=None, web_transport=None):
     """Run the production client against a loopback LocalMux peer for request assertions."""
     settings = settings or Settings()
     sessions = []
@@ -66,7 +66,9 @@ async def mux_client(handler, settings=None, *, required_key=None):
     server = await asyncio.start_server(accept, "127.0.0.1", 0)
     try:
         port = server.sockets[0].getsockname()[1]
-        async with StrinovaClient(replace(settings, local_mux_port=port)) as client:
+        async with StrinovaClient(
+            replace(settings, local_mux_port=port), web_transport=web_transport
+        ) as client:
             yield client
     finally:
         server.close()

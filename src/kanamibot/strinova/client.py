@@ -9,13 +9,17 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlencode, urlsplit
 
+from httpx import AsyncBaseTransport
+
 from kanamibot.core.timing import timed
 
 from .local_mux import DEFAULT_PORT, LocalMux, LocalMuxAuthError
+from .open_api import OpenAPI, OpenAPIPrivate, OpenAPIUnavailable
 from .query import QueryError, numeric_id
 
 HEALTH_CHECK_ATTEMPTS = 5
 HEALTH_RETRY_DELAY_SECONDS = 5
+LOCAL_TIMEOUT_WITH_WEB_FALLBACK = 15.0
 AUTH_FAILURE = "战绩 API 鉴权失败，请检查 STRINOVA_LOCAL_MUX_API_KEY。"
 DEFAULT_AVATAR_URL_TEMPLATE = (
     "https://cdn.jsdelivr.net/gh/Celest151/StrinovaData@main/"
@@ -29,7 +33,11 @@ class APIError(QueryError):
         self.code = code
 
 
-class ServiceUnavailable(APIError):
+class LocalAPIError(APIError):
+    """The local source failed before returning a usable business result."""
+
+
+class ServiceUnavailable(LocalAPIError):
     def __init__(self) -> None:
         super().__init__("卡拉彼丘战绩服务暂不可用，全部查询功能已暂停，恢复后自动可用。")
 
@@ -46,6 +54,7 @@ class Settings:
     browser_executable: str | None = None
     avatar_url_template: str = DEFAULT_AVATAR_URL_TEMPLATE
     api_key: str = field(default="", repr=False)
+    open_api_key: str = field(default="", repr=False)
 
     def __post_init__(self) -> None:
         if type(self.local_mux_port) is not int or not 1 <= self.local_mux_port <= 65535:
@@ -54,6 +63,8 @@ class Settings:
             raise QueryError("API 超时必须为 1–120 秒。")
         if any(ord(char) < 32 or ord(char) > 126 for char in self.api_key):
             raise QueryError("STRINOVA_LOCAL_MUX_API_KEY 必须为不含控制字符的 ASCII 文本。")
+        if any(not 33 <= ord(char) <= 126 for char in self.open_api_key):
+            raise QueryError("STRINOVA_OPEN_API_KEY 必须为不含空白和控制字符的 ASCII 文本。")
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -62,6 +73,7 @@ class Settings:
                 local_mux_port=int(os.getenv("STRINOVA_LOCAL_MUX_PORT", str(DEFAULT_PORT))),
                 timeout=float(os.getenv("STRINOVA_API_TIMEOUT", "90")),
                 api_key=os.getenv("STRINOVA_LOCAL_MUX_API_KEY", ""),
+                open_api_key=os.getenv("STRINOVA_OPEN_API_KEY", "").strip(),
                 browser_channel=os.getenv("STRINOVA_BROWSER_CHANNEL") or None,
                 browser_executable=os.getenv("STRINOVA_BROWSER_EXECUTABLE") or None,
                 avatar_url_template=os.getenv("STRINOVA_AVATAR_URL_TEMPLATE")
@@ -72,8 +84,15 @@ class Settings:
 
 
 class StrinovaClient:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(
+        self, settings: Settings, *, web_transport: AsyncBaseTransport | None = None
+    ) -> None:
         self._mux = LocalMux(settings.local_mux_port, settings.api_key)
+        self._web = (
+            OpenAPI(settings.open_api_key, settings.timeout, transport=web_transport)
+            if settings.open_api_key
+            else None
+        )
         self.timeout = settings.timeout
         self.health_timeout = min(settings.timeout, 5.0)
 
@@ -81,15 +100,33 @@ class StrinovaClient:
         return self
 
     async def __aexit__(self, *_: object) -> None:
-        await self._mux.aclose()
+        try:
+            await self._mux.aclose()
+        finally:
+            if self._web is not None:
+                await self._web.http.aclose()
 
     @timed()
     async def check_health(self) -> None:
-        for attempt in range(HEALTH_CHECK_ATTEMPTS):
+        try:
+            await self._check_local_health()
+        except LocalAPIError:
+            if self._web is not None:
+                try:
+                    await self._web.check_health()
+                except OpenAPIUnavailable:
+                    pass
+                else:
+                    return
+            raise
+
+    async def _check_local_health(self) -> None:
+        attempts = 1 if self._web is not None else HEALTH_CHECK_ATTEMPTS
+        for attempt in range(attempts):
             try:
                 health = json.loads(await self._mux.health(self.health_timeout))
             except LocalMuxAuthError as exc:
-                raise APIError(AUTH_FAILURE) from exc
+                raise LocalAPIError(AUTH_FAILURE) from exc
             except (OSError, EOFError, ValueError):
                 pass
             else:
@@ -98,7 +135,7 @@ class StrinovaClient:
                     for flag in ("hooked", "lua_ready", "game_tick_seen")
                 ):
                     return
-            if attempt < HEALTH_CHECK_ATTEMPTS - 1:
+            if attempt < attempts - 1:
                 await asyncio.sleep(HEALTH_RETRY_DELAY_SECONDS * 2**attempt)
         raise ServiceUnavailable()
 
@@ -106,51 +143,65 @@ class StrinovaClient:
     async def get(
         self, path: str, *, allow_missing_code: bool = False, **params: int | str
     ) -> dict[str, Any]:
-        await self.check_health()
-        target = "/" + path.lstrip("/")
+        path = path.lstrip("/")
+        web = self._web if self._web is not None and self._web.supports(path) else None
+        timeout = min(self.timeout, LOCAL_TIMEOUT_WITH_WEB_FALLBACK) if web else self.timeout
+        try:
+            return await self._get_local(path, params, allow_missing_code, timeout)
+        except LocalAPIError as local_error:
+            if web is not None:
+                try:
+                    data = await web.query(path, params)
+                except OpenAPIPrivate as exc:
+                    raise APIError("开启了隐私保护", code=8603) from exc
+                except OpenAPIUnavailable:
+                    pass
+                else:
+                    if data is not None:
+                        return data
+            elif self._web is not None and isinstance(local_error, ServiceUnavailable):
+                raise APIError("此项查询需要本机游戏服务，目前本机服务不可用。") from local_error
+            raise
+
+    async def _get_local(
+        self, path: str, params: dict[str, int | str], allow_missing_code: bool, timeout: float
+    ) -> dict[str, Any]:
+        await self._check_local_health()
+        target = "/" + path
         if params:
             target += "?" + urlencode(params)
         try:
-            status, body = await self._mux.query(target, self.timeout)
+            status, body = await self._mux.query(target, timeout)
         except LocalMuxAuthError as exc:
-            raise APIError(AUTH_FAILURE) from exc
+            raise LocalAPIError(AUTH_FAILURE) from exc
         except TimeoutError as exc:
-            raise APIError("API 请求超时，请稍后重试。") from exc
+            raise LocalAPIError("API 请求超时，请稍后重试。") from exc
         except (OSError, EOFError) as exc:
             raise ServiceUnavailable() from exc
         if status == 401:
-            raise APIError(AUTH_FAILURE)
+            raise LocalAPIError(AUTH_FAILURE)
         if status == 504:
-            raise APIError("查询超时，后端服务无响应")
+            raise LocalAPIError("查询超时，后端服务无响应")
         if status == 503:
             detail = None
             with suppress(ValueError):
                 payload = json.loads(body)
                 detail = payload.get("data") if isinstance(payload, dict) else None
             if isinstance(detail, dict) and detail.get("error_code") == "lobby_not_ready":
-                raise APIError("游戏大厅尚未登录或正在重连，请进入大厅后重试。")
+                raise LocalAPIError("游戏大厅尚未登录或正在重连，请进入大厅后重试。")
+        if status in (408, 429) or 500 <= status < 600:
+            raise LocalAPIError(f"API 返回 HTTP {status}。")
         if not 200 <= status < 300:
             raise APIError(f"API 返回 HTTP {status}。")
         try:
             envelope = json.loads(body)
         except ValueError as exc:
-            raise APIError("API 返回了非 JSON 数据。") from exc
+            raise LocalAPIError("API 返回了非 JSON 数据。") from exc
         if not isinstance(envelope, dict):
-            raise APIError("API 数据结构不符合预期。")
-        nested = envelope.get("data")
-        raw_error = envelope.get("error") or (
-            nested.get("error") if isinstance(nested, dict) else None
-        )
-        if isinstance(raw_error, str) and "career request is still pending" in raw_error:
-            raise APIError("游戏内生涯请求仍在处理中，请稍后重试。")
-        if envelope.get("ok") is not True:
-            raise APIError("API 查询失败或服务端查询已过期，请稍后重试。")
+            raise LocalAPIError("API 数据结构不符合预期。")
         data = envelope.get("data")
-        if not isinstance(data, dict):
-            raise APIError("API 数据结构不符合预期。")
-        code = data.get("code")
+        code = data.get("code") if isinstance(data, dict) else None
         errors = {
-            11: "游戏大厅连接暂未就绪，请稍后重试（业务代码 11）。",
             8603: "开启了隐私保护",
             8609: "不属于同一战区，无法查看对方战绩（业务代码 8609）。",
             8610: "查看过于频繁，请稍后重试（业务代码 8610）。",
@@ -159,6 +210,17 @@ class StrinovaClient:
         }
         if type(code) is int and code in errors:
             raise APIError(errors[code], code=code)
+        if type(code) is int and code == 11:
+            raise LocalAPIError("游戏大厅连接暂未就绪，请稍后重试（业务代码 11）。", code=code)
+        raw_error = envelope.get("error") or (
+            data.get("error") if isinstance(data, dict) else None
+        )
+        if isinstance(raw_error, str) and "career request is still pending" in raw_error:
+            raise LocalAPIError("游戏内生涯请求仍在处理中，请稍后重试。")
+        if envelope.get("ok") is not True:
+            raise LocalAPIError("API 查询失败或服务端查询已过期，请稍后重试。")
+        if not isinstance(data, dict):
+            raise LocalAPIError("API 数据结构不符合预期。")
         if not (allow_missing_code and "code" not in data) and (type(code) is not int or code != 0):
             raise APIError(f"数据暂不可用或未公开（业务代码 {code}）。", code=code)
         return data

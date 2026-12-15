@@ -311,6 +311,105 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private timeout", errors.getvalue())
 
 
+class WebFallbackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_local_results_take_priority_and_local_service_errors_use_website(self):
+        paths = []
+        local_ready = True
+
+        def local(request):
+            paths.append(request.url.path)
+            if local_ready:
+                return response({"friend": PLAYER})
+            return httpx.Response(503)
+
+        def website(request):
+            paths.append(request.url.path)
+            self.assertEqual(request.url.host, "kqhub.win")
+            self.assertEqual(request.headers["Authorization"], "Bearer website-key")
+            return response({"id": 123456, "nickname": "网页玩家"})
+
+        async with mux_client(
+            healthy_handler(local),
+            Settings(timeout=1, open_api_key="website-key"),
+            web_transport=httpx.MockTransport(website),
+        ) as client:
+            await client.check_health()
+            self.assertEqual((await client.profile("123456"))["friend"], PLAYER)
+            local_ready = False
+            self.assertEqual((await client.profile("123456"))["friend"]["nick"], "网页玩家")
+            local_ready = True
+            self.assertEqual((await client.profile("123456"))["friend"], PLAYER)
+
+        self.assertEqual(
+            paths,
+            ["/v1/players/123456"] * 2 + ["/v1/open/players/123456", "/v1/players/123456"],
+        )
+
+    async def test_local_health_failure_allows_website_report_and_local_only_error(self):
+        paths = []
+
+        def local(request):
+            paths.append(request.url.path)
+            return httpx.Response(200, json={"ok": True, "lua_ready": False})
+
+        def website(request):
+            paths.append(request.url.path)
+            if request.url.path == "/v1/open/me":
+                return response({})
+            self.assertEqual(request.url.path, "/v1/open/seasons")
+            return response({"current_season": None, "items": []})
+
+        async with mux_client(
+            local, Settings(open_api_key="website-key"), web_transport=httpx.MockTransport(website)
+        ) as client:
+            await client.check_health()
+            report = await fetch_report(client, Query("", view="seasons"))
+            self.assertEqual(report.sections["seasons"]["seasons"], [])
+            with self.assertRaisesRegex(APIError, "此项查询需要本机游戏服务"):
+                await client.card("123456")
+
+        self.assertEqual(
+            paths, ["/health", "/v1/open/me", "/health", "/v1/open/seasons", "/health"]
+        )
+
+    async def test_privacy_is_terminal_on_either_source(self):
+        for local_code in (8603, 8609, None):
+            with self.subTest(local_code=local_code):
+                website_calls = []
+
+                def local(_, local_code=local_code):
+                    if local_code is None:
+                        return httpx.Response(504)
+                    return httpx.Response(200, json={"ok": False, "data": {"code": local_code}})
+
+                def website(request, website_calls=website_calls):
+                    website_calls.append(request.url.path)
+                    return httpx.Response(403, json={"code": "PLAYER_PRIVATE"})
+
+                async with mux_client(
+                    healthy_handler(local),
+                    Settings(timeout=1, open_api_key="website-key"),
+                    web_transport=httpx.MockTransport(website),
+                ) as client:
+                    with self.assertRaises(APIError) as caught:
+                        await client.standings("123456", 1, 0, 0, 0)
+
+                self.assertEqual(caught.exception.code, local_code or 8603)
+                expected = ["/v1/open/players/123456/matches"] if local_code is None else []
+                self.assertEqual(website_calls, expected)
+
+    async def test_both_sources_unavailable_report_service_unavailable(self):
+        async with mux_client(
+            lambda _: httpx.Response(503),
+            Settings(open_api_key="website-key"),
+            web_transport=httpx.MockTransport(lambda _: httpx.Response(503)),
+        ) as client:
+            with self.assertRaises(ServiceUnavailable):
+                await client.check_health()
+            with self.assertRaises(ServiceUnavailable):
+                await client.search(nick="测试玩家")
+
+
 class HealthTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         sleep_patch = patch("kanamibot.strinova.client.asyncio.sleep", new_callable=AsyncMock)

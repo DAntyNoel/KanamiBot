@@ -223,8 +223,8 @@ Python 追踪逻辑、SQLite 存储及结算图独立实现，未复制其 Kotli
 
 ## 卡拉彼丘战绩图片
 
-战绩插件默认启用，加载时不主动请求战绩 API。每次查询前检查 `/health`，
-服务不可用时自动暂停该插件全部查询功能，恢复后自动可用。
+战绩插件默认启用，首次查询时检查本机游戏服务。配置 `STRINOVA_OPEN_API_KEY` 后，
+本机不可用时，网站支持的查询会切换到 KQHub。
 `#卡丘战绩 玩家名` 默认显示玩家概览，追加 `对局战绩` 可切换界面；
 `#卡丘赛季列表` 查看实时赛季，`#卡丘赛季 玩家名` 查询最近已结束主赛季，
 `#卡丘名片 玩家名` 查看名片。
@@ -250,7 +250,7 @@ uv run python scripts/query_strinova.py
 uv run python scripts/query_strinova.py "咕谷酱" --browser-channel chrome
 ```
 
-脚本和群聊战绩查询都通过 LocalMux 直连本机 v1.0.0 游戏 DLL，默认地址为 `127.0.0.1:19081`。运行脚本或 Bot 的 Windows 主机需同时运行游戏和 DLL。图片保存到忽略的 `data/strinova/`。
+脚本和群聊战绩查询优先通过 LocalMux 连接本机游戏 DLL，默认地址为 `127.0.0.1:19081`，其次使用已配置的 KQHub 网站接口。图片保存到忽略的 `data/strinova/`。
 支持玩家资料、状态、生涯、历史赛季、近期战绩和单局详情。
 命令、API 参数、浏览器配置见 [插件说明](src/kanamibot/plugins/strinova/README.md)。
 
