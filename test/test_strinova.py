@@ -372,6 +372,53 @@ class WebFallbackTests(unittest.IsolatedAsyncioTestCase):
             paths, ["/health", "/v1/open/me", "/health", "/v1/open/seasons", "/health"]
         )
 
+    async def test_website_career_displays_match_averages_and_round_damage(self):
+        player = {"id": 123456, "nickname": "测试玩家"}
+        endpoint = "/v1/open/players/123456"
+        payloads = {
+            "/v1/open/players": {"items": [player]},
+            endpoint: player,
+            endpoint + "/status": {"player_id": 123456},
+            endpoint + "/career": {
+                "player_id": 123456,
+                "is_current": True,
+                "modes": [
+                    {
+                        "mode": {"game": {"id": "5"}},
+                        "stats": {
+                            "games": 15,
+                            "kills": 107,
+                            "average_kills": 7.1333,
+                            "average_damage": 3058.6,
+                            "round_ave_damage": 257.7472,
+                        },
+                    },
+                    {
+                        "mode": {"game": {"id": "2"}},
+                        "stats": {
+                            "games": 1,
+                            "kills": 0,
+                            "average_kills": 0,
+                            "average_damage": None,
+                        },
+                    },
+                ],
+            },
+            endpoint + "/matches": {"items": [], "next_url": None},
+        }
+
+        async with mux_client(
+            lambda _: httpx.Response(503),
+            Settings(open_api_key="website-key"),
+            web_transport=httpx.MockTransport(lambda request: response(payloads[request.url.path])),
+        ) as client:
+            report = await fetch_report(client, Query("测试玩家"))
+
+        self.assertEqual(dict(report_context(report)["metrics"])["回合平均伤害"], "258")
+        html = render_html(report)
+        self.assertIn("<td>7.1</td><td>3,059</td>", html)
+        self.assertIn("<td>0.0</td><td>—</td>", html)
+
     async def test_privacy_is_terminal_on_either_source(self):
         for local_code in (8603, 8609, None):
             with self.subTest(local_code=local_code):
